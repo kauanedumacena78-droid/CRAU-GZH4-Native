@@ -51,7 +51,9 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio rsync lz4 kmod python-is-python3
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio rsync lz4 kmod python-is-python3 binutils
+          modprobe --version
+          readelf --version | sed -n '1p'
       - name: Acquire exact Google Clang revision
         run: |
           set -euo pipefail
@@ -173,6 +175,58 @@ jobs:
               assert len({x[1] for x in exports})==len(exports), "Conflicting export CRCs: "+name
               (target/(name+"-exports.json")).write_text(json.dumps(sorted(exports),indent=2)+"\n")
               print(name, "imports",len(json.loads(sig)["imports"]),"exports",len(exports),"paths",len(paths))
+          PY
+      - name: Compare rebuilt stock with real device ABI before experimental compilation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, hashlib, json, re, sys
+          reference=json.loads("{\"ipam\":{\"exports\":{\"count\":132,\"sha256\":\"8e3d98b0e73bb95fd03644e308728970230135a28a44d9ec23f936bb9a3ef96a\"},\"imports\":{\"count\":374,\"sha256\":\"7f8a920608e1efaae243096ca518867367860e20f8dd93038312789256d4fdfd\"},\"meta\":{\"depends\":\"gsim,ipa_fmwk,mdt_loader,mhi,qcom-scm,qcom_ipc_logging,qmi_helpers,rproc_qcom_common,smem\",\"license\":\"GPL v2\\nGPL v2\\nGPL v2\\nGPL v2\",\"name\":\"ipam\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0dd9570852e530d43eefe038629117e714fe6687c44ea5427fa100e9ef85edf0\"},\"gsim\":{\"exports\":{\"count\":78,\"sha256\":\"c4a149df3afcb9fb4aa0274308f431c6a244336b3f62d3416fd3441f3e97a19f\"},\"imports\":{\"count\":69,\"sha256\":\"e365107fa39e2d1c91c4baf9560abe72a01992602e91c14e5035be9d088c453e\"},\"meta\":{\"depends\":\"qcom_ipc_logging\",\"license\":\"GPL v2\",\"name\":\"gsim\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0ef37d4900bcc5b2c9608e8611d96ac314ddeb8b97692f272b5bd01fbd3a739c\"}}")
+          def run(*args):
+              return subprocess.check_output(args,text=True).strip()
+          def query(p):
+              h=run("readelf","-h",str(p))
+              assert "AArch64" in h and "REL (Relocatable file)" in h and "ELF64" in h and "little endian" in h,p
+              def crc_map(flag):
+                  result={}
+                  for line in run("modprobe",flag,str(p)).splitlines():
+                      fields=line.split()
+                      assert len(fields)==2 and re.fullmatch(r"0x[0-9a-fA-F]+",fields[0]), (flag,line)
+                      crc,sym=fields
+                      assert sym not in result, (flag,sym)
+                      result[sym]=f"{int(crc,16):08x}"
+                  assert result,(flag,str(p))
+                  return result
+              meta={k:run("modinfo","-F",k,str(p)) for k in ("name","vermagic","depends","license","signer","sig_key","sig_hashalgo")}
+              meta["depends"]=",".join(sorted(filter(None,meta["depends"].split(","))))
+              imports=crc_map("--show-modversions")
+              exports=crc_map("--show-exports")
+              assert "module_layout" in imports
+              # Refuse to infer export CRC equality when kmod cannot read actual CRCs.
+              assert any(int(v,16) for v in exports.values()), "Export CRCs not available"
+              return {"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"meta":meta,"imports":imports,"exports":exports}
+          def digest_map(a):
+              return {"count":len(a),"sha256":hashlib.sha256(json.dumps(a,sort_keys=True,separators=(",",":")).encode()).hexdigest()}
+          issues=[]
+          records={}
+          for name in ('ipam','gsim'):
+              o=reference[name]
+              paths=pathlib.Path('report/stock',name+'-paths.txt').read_text().splitlines()
+              assert paths, 'Stock module paths missing: '+name
+              records[name]=[]
+              for p in paths:
+                  c=query(pathlib.Path(p))
+                  records[name].append({'path':p,'reference':o,'actual':c})
+                  for k in ('name','vermagic','depends','license'):
+                      if o['meta'][k]!=c['meta'][k]: issues.append(f'{p} metadata {k}: {o["meta"][k]!r} != {c["meta"][k]!r}')
+                  for k in ('imports','exports'):
+                      actual=digest_map(c[k])
+                      if o[k]!=actual: issues.append(f'{p} {k}: {o[k]} != {actual}')
+          pathlib.Path('report/stock-device-reference.json').write_text(json.dumps(records,indent=2,sort_keys=True)+'\n')
+          result='STOCK_DEVICE_ABI_FAIL\n'+'\n'.join(issues) if issues else 'STOCK_DEVICE_ABI_PASS: rebuilt stock matches device-original metadata and symbol CRC maps; runtime safety NOT established.'
+          pathlib.Path('report/stock-device-gate.txt').write_text(result+'\n')
+          print(result)
+          sys.exit(bool(issues))
           PY
       - name: Apply exact validated source candidate
         run: |
