@@ -119,11 +119,30 @@ jobs:
         run: |
           set -euo pipefail
           python3 - stock <<'PY'
-          import pathlib, subprocess, json, re
+          import pathlib, subprocess, json, re, hashlib, struct
           root=pathlib.Path("src/out")
           target=pathlib.Path("report")/(__import__("sys").argv[1])
           target.mkdir(parents=True,exist_ok=True)
           def run(*a): return subprocess.check_output(a,text=True).strip()
+          def exec_digest(p):
+              b=p.read_bytes()
+              assert b[:6]==b'\x7fELF\x02\x01',p
+              h=struct.unpack_from("<16sHHIQQQIHHHHHH",b)
+              assert h[1]==1 and h[2]==183,p
+              off,ent,num,idx=h[6],h[11],h[12],h[13]
+              assert ent==64 and 0<idx<num and off+ent*num<=len(b),p
+              sec=[struct.unpack_from("<IIQQQQIIQQ",b,off+i*ent) for i in range(num)]
+              st=sec[idx]
+              names=b[st[4]:st[4]+st[5]]
+              parts=[]
+              for q in sec:
+                  if not (q[2]&4) or q[5]==0: continue
+                  assert q[1]!=8 and q[4]+q[5]<=len(b),p
+                  end=names.find(b'\x00',q[0])
+                  assert end>=0,p
+                  parts.append((names[q[0]:end].decode(),hashlib.sha256(b[q[4]:q[4]+q[5]]).hexdigest()))
+              assert parts,p
+              return hashlib.sha256(json.dumps(sorted(parts),separators=(",",":")).encode()).hexdigest()
           for name in ("ipam","gsim"):
               mods=sorted(root.rglob(name+".ko"))
               assert mods, "Missing built module: "+name
@@ -139,6 +158,9 @@ jobs:
                   variants.setdefault(sig,[]).append(str(m))
               assert len(variants)==1, "Missing or inconsistent module ABI variants: "+name
               sig,paths=next(iter(variants.items()))
+              executable={exec_digest(pathlib.Path(p)) for p in paths}
+              assert len(executable)==1, "Conflicting executable module variants: "+name
+              (target/(name+"-exec.sha256")).write_text(next(iter(executable))+"\n")
               (target/(name+".json")).write_text(sig+"\n")
               (target/(name+"-paths.txt")).write_text("\n".join(paths)+"\n")
               exports=set()
@@ -188,11 +210,30 @@ jobs:
         run: |
           set -euo pipefail
           python3 - candidate <<'PY'
-          import pathlib, subprocess, json, re
+          import pathlib, subprocess, json, re, hashlib, struct
           root=pathlib.Path("src/out")
           target=pathlib.Path("report")/(__import__("sys").argv[1])
           target.mkdir(parents=True,exist_ok=True)
           def run(*a): return subprocess.check_output(a,text=True).strip()
+          def exec_digest(p):
+              b=p.read_bytes()
+              assert b[:6]==b'\x7fELF\x02\x01',p
+              h=struct.unpack_from("<16sHHIQQQIHHHHHH",b)
+              assert h[1]==1 and h[2]==183,p
+              off,ent,num,idx=h[6],h[11],h[12],h[13]
+              assert ent==64 and 0<idx<num and off+ent*num<=len(b),p
+              sec=[struct.unpack_from("<IIQQQQIIQQ",b,off+i*ent) for i in range(num)]
+              st=sec[idx]
+              names=b[st[4]:st[4]+st[5]]
+              parts=[]
+              for q in sec:
+                  if not (q[2]&4) or q[5]==0: continue
+                  assert q[1]!=8 and q[4]+q[5]<=len(b),p
+                  end=names.find(b'\x00',q[0])
+                  assert end>=0,p
+                  parts.append((names[q[0]:end].decode(),hashlib.sha256(b[q[4]:q[4]+q[5]]).hexdigest()))
+              assert parts,p
+              return hashlib.sha256(json.dumps(sorted(parts),separators=(",",":")).encode()).hexdigest()
           for name in ("ipam","gsim"):
               mods=sorted(root.rglob(name+".ko"))
               assert mods, "Missing built module: "+name
@@ -208,6 +249,9 @@ jobs:
                   variants.setdefault(sig,[]).append(str(m))
               assert len(variants)==1, "Missing or inconsistent module ABI variants: "+name
               sig,paths=next(iter(variants.items()))
+              executable={exec_digest(pathlib.Path(p)) for p in paths}
+              assert len(executable)==1, "Conflicting executable module variants: "+name
+              (target/(name+"-exec.sha256")).write_text(next(iter(executable))+"\n")
               (target/(name+".json")).write_text(sig+"\n")
               (target/(name+"-paths.txt")).write_text("\n".join(paths)+"\n")
               exports=set()
@@ -228,13 +272,22 @@ jobs:
             cmp "report/stock/$name.json" "report/candidate/$name.json"
             cmp "report/stock/$name-exports.json" "report/candidate/$name-exports.json"
           done
+          if cmp -s report/stock/ipam-exec.sha256 report/candidate/ipam-exec.sha256; then
+            echo "BLOCKED: rebuilt IPA executable sections did not change; candidate modification not demonstrated" | tee report/ABI_GATE.txt
+            exit 1
+          fi
+          if cmp -s report/stock/gsim-exec.sha256 report/candidate/gsim-exec.sha256; then
+            echo "GSI executable sections unchanged; retain device-original gsim.ko" | tee report/gsim-code-result.txt
+          else
+            echo "GSI executable sections differ despite source changes targeting IPA; inspect before use" | tee report/gsim-code-result.txt
+          fi
           mkdir -p report/UNVALIDATED_OFFLINE_ONLY
           for name in ipam gsim; do
             f=$(head -n1 "report/candidate/$name-paths.txt")
             cp "$f" "report/UNVALIDATED_OFFLINE_ONLY/$name.ko"
           done
           sha256sum report/UNVALIDATED_OFFLINE_ONLY/*.ko > report/candidate-sha256.txt
-          echo 'PASS: rebuilt baseline vs candidate imported CRCs, exports, and module metadata only. Original device binaries not yet compared. NOT INSTALLABLE.' | tee report/ABI_GATE.txt
+          echo 'PASS: rebuilt baseline vs candidate imported CRCs, exports, and module metadata; IPA executable-section change detected. Original device binaries not yet compared. NOT INSTALLABLE.' | tee report/ABI_GATE.txt
       - name: Upload experimental build evidence
         if: always()
         uses: actions/upload-artifact@v4
