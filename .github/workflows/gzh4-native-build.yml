@@ -96,10 +96,87 @@ jobs:
           done
           echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
           df -h .
+      - name: CRAU R4 - constrain LLD and inspect runner resources
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          B="$PWD/src/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin"
+          P="$B/ld.lld"
+          R="$B/ld.lld.crau-original"
+          test -x "$P"
+          test ! -e "$R" && test ! -L "$R"
+          if [ -L "$P" ]; then
+            ln -s "$(readlink "$P")" "$R"
+          else
+            ln "$P" "$R"
+          fi
+          "$P" --version | tee report/lld-version.txt
+          "$P" --help > report/lld-help.txt
+          grep -q -- '--threads=' report/lld-help.txt
+          grep -q -- '--thinlto-jobs=' report/lld-help.txt
+          ORIG_SHA=$(sha256sum "$R" | awk '{print $1}')
+          printf '%s\n' "$ORIG_SHA" > report/lld-original.sha256
+          cat > "$B/.ld.lld.crau-wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          here=${0%/*}
+          if [ "$here" = "$0" ]; then here=$(dirname "$(command -v "$0")"); fi
+          real="$here/ld.lld.crau-original"
+          for arg in "$@"; do
+            case "$arg" in
+              --version|--help|--help-hidden|-v) exec -a ld.lld "$real" "$@" ;;
+              --threads=*|--thinlto-jobs=*) echo "CRAU: unexpected explicit LLD parallelism option: $arg" >&2; exit 2 ;;
+            esac
+          done
+          printf 'CRAU_LLD_START threads=2 thinlto_jobs=2 %s\n' "$(date -u +%FT%TZ)" >&2
+          exec -a ld.lld "$real" --threads=2 --thinlto-jobs=2 "$@"
+          SH
+          chmod 755 "$B/.ld.lld.crau-wrapper"
+          mv -f "$B/.ld.lld.crau-wrapper" "$P"
+          test "$(sha256sum "$R" | awk '{print $1}')" = "$ORIG_SHA"
+          "$P" --version | cmp - report/lld-version.txt
+          for mode in native thin full; do
+            extra=()
+            if [ "$mode" != native ]; then extra+=("-flto=$mode"); fi
+            printf 'int crau_lld_preflight;\n' | "$B/clang" --target=aarch64-linux-gnu "${extra[@]}" -x c -c -o report/lld-preflight.o -
+            "$P" -r -o report/lld-preflight-linked.o report/lld-preflight.o
+            "$B/llvm-readelf" -h report/lld-preflight-linked.o | tee "report/lld-preflight-$mode-elf.txt"
+          done
+          rm report/lld-preflight.o report/lld-preflight-linked.o
+          {
+            date -u +%FT%TZ
+            nproc
+            free -m
+            df -h .
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+            cat /proc/self/cgroup
+          } | tee report/runner-resources-initial.txt
+          cat > "$RUNNER_TEMP/crau-resource-monitor.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          while :; do
+            printf 'CRAU_RESOURCE %s\n' "$(date -u +%FT%TZ)"
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo || true
+            cg=$(awk -F: '$1==0{print $3}' /proc/self/cgroup)
+            for root in "/sys/fs/cgroup$cg" /sys/fs/cgroup; do
+              for f in memory.current memory.max memory.events; do
+                if [ -r "$root/$f" ]; then printf '%s: ' "$root/$f"; tr '\n' ' ' < "$root/$f"; printf '\n'; fi
+              done
+              [ "$root" != /sys/fs/cgroup ] || break
+            done
+            df -h . | tail -n 1
+            sleep 20
+          done
+          SH
+          chmod 755 "$RUNNER_TEMP/crau-resource-monitor.sh"
       - name: Attempt stock Samsung native build
         timeout-minutes: 95
         run: |
           set -euo pipefail
+          mkdir -p "$PWD/report"
+          bash "$RUNNER_TEMP/crau-resource-monitor.sh" > >(tee -a "$PWD/report/runner-resources-build.txt") 2>&1 &
+          CRAU_MON=$!
+          trap 'kill "$CRAU_MON" 2>/dev/null || true; wait "$CRAU_MON" 2>/dev/null || true' EXIT
           ROOT="$PWD"
           cd src
           export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
