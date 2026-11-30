@@ -1,0 +1,68 @@
+name: CRAU CPU UV R3 - native provider ownership review
+on:
+  push:
+    branches: [cpu-uv-r1-offline-review]
+    paths: ['.github/workflows/cpu-uv-r3-provider-review.yml']
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Restore exact Samsung sources
+        run: |
+          set -euo pipefail
+          mkdir -p src evidence
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip -p S22_U10_Undervolt_20261124_110744.tar.gz
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          echo '89c74d0c836e5ce310e026976ff49bc835ec3c65c23d2e16dfdfa16ded19da1b  S22_U10_Undervolt_20261124_110744.tar.gz' | sha256sum -c -
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+      - name: Trace actual rail ownership and protocol implementations
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, tarfile, gzip, subprocess, collections
+          root=pathlib.Path("src/kernel_platform/msm-kernel")
+          ev=pathlib.Path("evidence")
+          paths=[p for p in root.rglob("*") if p.is_file() and p.suffix in (".c",".h") and re.search(r"shared.?rail|c1dcvs|cpucp|qcom-cpufreq-hw|cpufreq_stats_scmi",p.name,re.I) and "habanalabs" not in str(p)]
+          for i,p in enumerate(sorted(paths)):
+              (ev/f"{i:03d}-{p.name}").write_bytes(p.read_bytes())
+              print("SOURCE",p)
+          rx=re.compile(r"shared.?rail|cpufreq-hw-epss|17d91000|17d92000|17d93000|cpu[0-9_]*-supply|cprh|apc[0-9]|cpu.?voltage|voltage.?margin",re.I)
+          with (ev/"device-tree-matches.txt").open("w") as out:
+              for p in root.rglob("*"):
+                  if not p.is_file() or p.suffix not in (".dts",".dtsi",".yaml"): continue
+                  if not re.search(r"taro|sm8450|b0q|qcom|shared.?rail",str(p),re.I): continue
+                  for n,l in enumerate(p.read_text(errors="replace").splitlines(),1):
+                      if rx.search(l): print(f"{p}:{n}: {l}",file=out)
+          archive=pathlib.Path("S22_U10_Undervolt_20261124_110744.tar.gz")
+          with tarfile.open(archive) as t, (ev/"stock-release-evidence.txt").open("w") as out:
+              counts=collections.Counter()
+              for m in t.getmembers():
+                  if not m.isfile(): continue
+                  f=t.extractfile(m)
+                  if m.name.endswith(".ko"):
+                      data=f.read()
+                      for v in re.findall(rb"vermagic=([^\x00\n]+)",data): counts[v.decode(errors="replace")]+=1
+                  elif pathlib.PurePosixPath(m.name).name=="config.gz":
+                      cfg=gzip.decompress(f.read()).decode(errors="replace")
+                      for l in cfg.splitlines():
+                          if re.search(r"SCMI|CPUFREQ|CPR|CPUCP|MODVERSIONS|CFI_CLANG",l): print(l,file=out)
+              print("STOCK_MODULE_VERMAGIC",counts,file=out)
+          for p in sorted(ev.glob("*shared*rail*")):
+              print(p.name)
+              print(p.read_text(errors="replace")[:22000])
+          print((ev/"stock-release-evidence.txt").read_text())
+          PY
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-CPU-UV-R3-native-provider-evidence
+          path: evidence/
