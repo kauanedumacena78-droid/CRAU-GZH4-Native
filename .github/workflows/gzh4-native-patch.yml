@@ -1,0 +1,90 @@
+name: CRAU174 - GZH4 native patch preparation
+on:
+  push:
+    paths:
+      - '.github/workflows/gzh4-native-patch.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch verified Samsung archives
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+      - name: Extract targeted source and prepare reversible IPA patch
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, re, difflib, hashlib
+          files={}
+          delta={}
+          for archive,member,dest in [('SM-S908E_16_Opensource.zip','Kernel.tar.gz',files),('SM-S908E_16_Opensource_S908EXXSEGZH4.zip','S908EXXSEGZH4_kernel.tar.gz',delta)]:
+              with zipfile.ZipFile(archive) as z,z.open(member) as raw,tarfile.open(fileobj=raw,mode='r|*') as t:
+                  for m in t:
+                      if not m.isfile(): continue
+                      n=m.name.removeprefix('./').removeprefix('Kernel/')
+                      p=pathlib.PurePosixPath(n)
+                      if n.startswith('vendor/qcom/opensource/dataipa/') and p.suffix in ('.c','.h') or n.startswith('kernel_platform/') and (p.name in ('build.config.common','build.config.msm.common','build.config.msm.waipio','build.config.msm.waipio.sec','build.config.msm.gki','prepare_vendor.sh','brunch','_wrapper_common.sh') or 'build.config.sec' in p.name) or n.startswith('vendor/qcom/opensource/dataipa/') and p.name in ('Makefile','Kbuild','Kconfig','Android.mk'):
+                          if m.size<4000000: dest[n]=t.extractfile(m).read().decode('utf-8','replace')
+                      elif 'GZH4' in archive: print('DELTA_PATH',n)
+          files.update(delta)
+          out=pathlib.Path('report')
+          def contexts(name,src,pattern,before=10,after=20,cap=200):
+              ls=src.splitlines()
+              hits=[i for i,l in enumerate(ls) if re.search(pattern,l)]
+              if not hits:return
+              print('SOURCE',name,'MATCHES',len(hits))
+              inds=set()
+              for i in hits[:cap]: inds.update(range(max(0,i-before),min(len(ls),i+after+1)))
+              for i in sorted(inds): print(f'{i+1}: {ls[i]}')
+          for n,s in files.items():
+              if 'dataipa' not in n:
+                  contexts(n,s,r'CLANG|LLVM|PREBUILT|EXT_MODULES|DEFCONFIG|sec|waipio|TOOLCHAIN',3,4,30)
+              elif n.endswith(('Makefile','Kbuild','Android.mk','Kconfig')):
+                  contexts(n,s,r'ipam|gsim|CONFIG_IPA|CONFIG_GSI|KBUILD|obj-',2,3,35)
+              else:
+                  contexts(n,s,r'\bIPA_PM_GROUP_APPS\b|\bipa_gsi_setup_event_ring\b|\bIPA_CLIENT_APPS_WAN_(CONS|COAL_CONS)\b|\bint_modt\s*=|\bint_modc\s*=',5,9,18)
+          target='vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c'
+          orig=files[target]
+          header=files[target[:-1]+'h']
+          assert re.search(r'^#define\s+IPA_PM_DEFERRED_TIMEOUT\s+100\b',header,re.M)
+          group=any(re.search(r'\bIPA_PM_GROUP_APPS\s*(?:=\s*[^,}]+)?\s*[,}]',s) for n,s in files.items() if n.endswith('.h'))
+          needle='delay = IPA_PM_DEFERRED_TIMEOUT;'
+          assert orig.count(needle)==2
+          assert all(x in orig for x in ['client->group = params->group','IPA_HW_MODE_VIRTUAL','IPA_HW_MODE_EMULATION'])
+          if not group:
+              print('IPA_PATCH_BLOCKED: APPS enum definition not verified in selected headers')
+          else:
+              replacement=('delay = IPA_PM_DEFERRED_TIMEOUT;\n'
+                  '#ifdef CRAU174_IPA_APPS_EXPERIMENT\n'
+                  '\t\tif (client->group == IPA_PM_GROUP_APPS &&\n'
+                  '\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_VIRTUAL &&\n'
+                  '\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_EMULATION)\n'
+                  '\t\t\tdelay = 75;\n'
+                  '#endif')
+              patched=orig.replace(needle,replacement)
+              assert patched.count('delay = 75;')==2
+              assert patched.replace(replacement,needle)==orig
+              patch=''.join(difflib.unified_diff(orig.splitlines(True),patched.splitlines(True),fromfile='a/'+target,tofile='b/'+target))
+              (out/'CRAU174_ipa_apps_experimental.patch').write_text(patch)
+              print(patch)
+              print('IPA_PATCH_GENERATED default off; enable only in experimental build with -DCRAU174_IPA_APPS_EXPERIMENT')
+              print('ORIGINAL_SOURCE_SHA256',hashlib.sha256(orig.encode()).hexdigest())
+          print('PREPARATION_COMPLETE; GSI not modified; no binary build or load')
+          PY
+      - name: Upload generated source patch if present
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU174-source-preparation
+          path: report/
+          if-no-files-found: warn
