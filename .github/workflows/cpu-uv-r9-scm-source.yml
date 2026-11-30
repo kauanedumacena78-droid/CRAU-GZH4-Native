@@ -1,0 +1,60 @@
+name: CRAU R9 - exact GZH4 secure IO and CPU rail source audit
+on:
+  push:
+    branches: [cpu-uv-r1-offline-review]
+    paths: ['.github/workflows/cpu-uv-r9-scm-source.yml']
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_RELEASE: gzh4-source
+    steps:
+      - name: Restore exact sources and original config
+        run: |
+          set -euo pipefail
+          mkdir -p src inputs report module original
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          test -f src/kernel_platform/common/Makefile
+      - name: Extract only relevant secure IO and CPU voltage implementations
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,re
+          root=pathlib.Path("src")
+          report=pathlib.Path("report")
+          out=report/"source"
+          out.mkdir()
+          calls=re.compile(r'\bqcom_scm_io_(?:readl|writel)\s*\(')
+          targets=re.compile(r'\bcflm_vbf\b|\bcpu_voltage_cooling\b|\b(?:QCOM_SCM_SVC_IO|QCOM_SCM_IO_READ|QCOM_SCM_IO_WRITE)\b')
+          with (report/"secure-io-call-sites.txt").open("w") as fp:
+              for p in root.rglob("*"):
+                  if not p.is_file() or p.suffix not in (".c",".h",".dts",".dtsi"): continue
+                  try: t=p.read_text(errors="replace")
+                  except OSError: continue
+                  if not (calls.search(t) or targets.search(t)): continue
+                  lines=t.splitlines()
+                  for i,l in enumerate(lines):
+                      if calls.search(l) or targets.search(l):
+                          fp.write(f"{p}:{i+1}: {l.strip()}\n")
+                  if p.name in ("qcom_scm.c","qcom_scm.h","cpu_voltage_cooling.c") or "cflm_vbf" in t:
+                      rel=p.relative_to(root)
+                      dest=out/rel
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      dest.write_text(t)
+          PY
+          cat report/secure-io-call-sites.txt
+          find report/source -type f -print
+      - name: Upload source-only evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-R9-exact-SCM-source-evidence
+          path: report/
