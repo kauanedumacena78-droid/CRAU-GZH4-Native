@@ -101,7 +101,11 @@ jobs:
           (report/"ipa_pm.patch").write_text(diff)
           (report/"ipa_pm.candidate.c").write_text(new)
           print(diff)
+          import stat
+          assert p.is_file() and not p.is_symlink(), "unexpected source type"
+          p.chmod(p.stat().st_mode | stat.S_IWUSR)
           p.write_text(new)
+          assert p.read_text() == new, "write verification failed"
           print("CANDIDATE_SOURCE_PATCHED",len(matches),"default=100; not deployment")
           PY
       - name: Extract precise WAN setup and build dependencies
