@@ -1,4 +1,4 @@
-name: CRAU CPU UV R1 - isolated offline review and build
+name: CRAU CPU UV R2 - ABI correction and provider review
 on:
   push:
     branches: [cpu-uv-r1-offline-review]
@@ -63,6 +63,44 @@ jobs:
           pathlib.Path("module/Makefile").write_text("obj-m := crau_cpu_uv.o\n")
           PY
           echo 'ab6d117b40035b4e32676cbb186f7a85f1e2341550cf127f3d0443e18804e7fd  inputs/device.config' | sha256sum -c -
+      - name: R2 remove uncorroborated compiler-generated bcmp and inspect provider source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          p=pathlib.Path("module/crau_cpu_uv.c")
+          s=p.read_text()
+          old="    if (strcmp(init_utsname()->release, RELEASE)) return -EPROTONOSUPPORT;"
+          new="""    /* READ_ONCE on each character prevents folding into bcmp.
+           * Preserve the exact release check and terminating NUL. */
+          {
+              const char *actual = init_utsname()->release;
+              unsigned int k;
+              for (k = 0; k < sizeof(RELEASE); k++) {
+                  if (READ_ONCE(actual[k]) != RELEASE[k])
+                      return -EPROTONOSUPPORT;
+              }
+          }"""
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          assert s.count("#ifdef CRAU_EXPERIMENTAL_MMIO_WRITE")==2
+          p.write_text(s)
+          pathlib.Path("report/crau_cpu_uv_r2.c").write_text(s)
+          PY
+          # Inspect only source evidence; no guessed firmware commands.
+          python3 - <<'PY'
+          import pathlib,re
+          root=pathlib.Path("src")
+          names=re.compile(r"cpufreq-hw|cpucp|cprh|scmi|cpr3|rpmh-regulator",re.I)
+          terms=re.compile(r"margin|volt_lut|voltage_lut|set_voltage|voltage_set|voltage_offset|writel|protocol_id|message_id|mbox_send_message",re.I)
+          with pathlib.Path("report/provider-source.txt").open("w") as out:
+              for p in sorted(root.rglob("*")):
+                  if p.suffix not in (".c",".h",".dtsi",".yaml") or not p.is_file(): continue
+                  if not names.search(p.name): continue
+                  out.write(f"\\n=== {p} ===\\n".replace("\\n","\n"))
+                  for n,line in enumerate(p.read_text(errors="replace").splitlines(),1):
+                      if terms.search(line): out.write(f"{n}: {line.strip()}\n")
+          PY
       - name: Acquire toolchain and GKI symbols
         run: |
           set -euo pipefail
