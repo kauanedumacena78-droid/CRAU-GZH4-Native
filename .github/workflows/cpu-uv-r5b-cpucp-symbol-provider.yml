@@ -1,0 +1,66 @@
+name: CRAU CPU UV R5B - corrected CPUCP provider source audit
+on:
+  push:
+    branches: [cpu-uv-r1-offline-review]
+    paths: ['.github/workflows/cpu-uv-r5b-cpucp-symbol-provider.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Restore exact Samsung sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p src evidence
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip -p S22_U10_Undervolt_20261124_110744.tar.gz
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+      - name: Resolve CPUCP implementation, Kconfig and full DT topology
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,re,tarfile,gzip,collections
+          root=pathlib.Path("src/kernel_platform/msm-kernel")
+          ev=pathlib.Path("evidence")
+          names=re.compile(r"cpucp_scmi_shared_rail_boost_init|SCMI_PROTOCOL_SHARED_RAIL|shared_rail_boost|SCMI_C1DCVS_PROTOCOL|cpufreq-hw-epss|qcom,cpufreq-hw-epss|qcom,lut-row-size|qcom,lut-max-entries|cpu-supply|qcom,cpr|cpr3|cprh",re.I)
+          suffixes={".c",".h",".dts",".dtsi",".yaml",""}
+          with (ev/"symbol-definition-and-dt-search.txt").open("w") as out:
+              for p in root.rglob("*"):
+                  if not p.is_file() or p.suffix not in suffixes: continue
+                  try: lines=p.read_text(errors="replace").splitlines()
+                  except OSError: continue
+                  hits=[i for i,x in enumerate(lines) if names.search(x)]
+                  if not hits: continue
+                  print(f"\n=== {p} ===",file=out)
+                  seen=set()
+                  for i in hits:
+                      for n in range(max(0,i-4),min(len(lines),i+7)):
+                          if n not in seen: print(f"{n+1}: {lines[n]}",file=out);seen.add(n)
+          # Record all relevant Kconfig declarations and exact target config values.
+          with (ev/"kconfig-cpr-cpufreq-scmi.txt").open("w") as out:
+              for p in root.rglob("Kconfig*"):
+                  if not p.is_file(): continue
+                  lines=p.read_text(errors="replace").splitlines()
+                  for i,l in enumerate(lines):
+                      if re.search(r"config (QCOM_CPR|.*CPR.*|.*CPUFREQ.*HW.*|ARM_SCMI_CPUFREQ|ARM_SCMI_PROTOCOL)",l,re.I):
+                          print(f"\n=== {p}:{i+1} ===",file=out)
+                          print("\\n".join(f"{j+1}: {lines[j]}" for j in range(i,min(len(lines),i+12))), file=out)
+          archive=pathlib.Path("S22_U10_Undervolt_20261124_110744.tar.gz")
+          with tarfile.open(archive) as t:
+              m=next((m for m in t.getmembers() if m.name.endswith("config.gz")),None)
+              if m:
+                  cfg=gzip.decompress(t.extractfile(m).read()).decode(errors="replace")
+                  (ev/"stock-config-extract.txt").write_text("\n".join(l for l in cfg.splitlines() if re.search(r"SCMI|CPUFREQ|CPR|REGULATOR",l)))
+          print("SOURCE_SEARCH_DONE")
+          PY
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-CPU-UV-R5-CPUCP-provider-symbol-evidence
+          path: evidence/
