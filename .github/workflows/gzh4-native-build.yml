@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -96,7 +96,26 @@ jobs:
           done
           echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
           df -h .
-      - name: CRAU R4 - constrain LLD and inspect runner resources
+      - name: CRAU R5 - provision additional runner-only swap
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          F="$RUNNER_TEMP/crau-r5.swap"
+          test ! -e "$F"
+          available=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')
+          # Reserve at least 16 GiB of free disk at this point after allocating 8 GiB.
+          test "$available" -ge 25165824 || { echo "CRAU_R5_BLOCKED: insufficient disk for additional swap"; exit 1; }
+          free -m | tee report/swap-before.txt
+          sudo install -m 600 /dev/null "$F"
+          sudo dd if=/dev/zero of="$F" bs=1M count=8192 conv=fsync status=progress
+          sudo mkswap "$F"
+          sudo swapon "$F"
+          swapon --show --bytes | tee report/swap-active.txt
+          swapon --show=NAME --noheadings | grep -Fx "$F"
+          free -m | tee report/swap-after.txt
+          df -h . "$RUNNER_TEMP" | tee report/disk-after-swap.txt
+          echo "CRAU_R5_SWAP_READY: 8 GiB additional swap; runner-only"
+      - name: CRAU R5 - constrain LLD and inspect runner resources
         run: |
           set -euo pipefail
           mkdir -p report
@@ -128,8 +147,8 @@ jobs:
               --threads=*|--thinlto-jobs=*) echo "CRAU: unexpected explicit LLD parallelism option: $arg" >&2; exit 2 ;;
             esac
           done
-          printf 'CRAU_LLD_START threads=2 thinlto_jobs=2 %s\n' "$(date -u +%FT%TZ)" >&2
-          exec -a ld.lld "$real" --threads=2 --thinlto-jobs=2 "$@"
+          printf 'CRAU_LLD_START threads=1 thinlto_jobs=1 %s\n' "$(date -u +%FT%TZ)" >&2
+          exec -a ld.lld "$real" --threads=1 --thinlto-jobs=1 "$@"
           SH
           chmod 755 "$B/.ld.lld.crau-wrapper"
           mv -f "$B/.ld.lld.crau-wrapper" "$P"
@@ -164,13 +183,14 @@ jobs:
               done
               [ "$root" != /sys/fs/cgroup ] || break
             done
+            if [ -r /proc/pressure/memory ]; then cat /proc/pressure/memory; fi
             df -h . | tail -n 1
             sleep 20
           done
           SH
           chmod 755 "$RUNNER_TEMP/crau-resource-monitor.sh"
       - name: Attempt stock Samsung native build
-        timeout-minutes: 95
+        timeout-minutes: 150
         run: |
           set -euo pipefail
           mkdir -p "$PWD/report"
@@ -201,7 +221,7 @@ jobs:
           grep -inE 'fatal error:|error:|No rule to make|No such file|not found|Error [0-9]+|Killed|No space left' "$ROOT/report/stock-build.log" | tail -n 100 > "$ROOT/report/failure-extract.txt" || true
           tail -n 100 "$ROOT/report/stock-build.log" > "$ROOT/report/build-tail.txt"
           {
-            echo '### CRAU175 R3 compilation result'
+            echo '### CRAU175 R5 compilation result'
             echo 'Compiler/driver exit:' "${result[0]}"
             echo 'Log capture exit:' "${result[1]}"
             echo 'Last diagnostic lines:'
