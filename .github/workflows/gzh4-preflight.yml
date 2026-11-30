@@ -1,0 +1,65 @@
+name: CRAU172 - GZH4 source preflight
+on:
+  push:
+    paths:
+      - '.github/workflows/gzh4-preflight.yml'
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.event_name != 'release' || github.event.release.tag_name == 'gzh4-source'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Linux toolchain availability
+        run: |
+          set -euo pipefail
+          uname -a
+          df -h .
+          python3 --version
+          gh --version
+          clang --version || true
+          echo 'Runner available; no kernel module has been compiled.'
+      - name: Retrieve and verify Samsung source
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p source-input
+          cd source-input
+          gh release download gzh4-source --pattern '*.zip*'
+          python3 - <<'PY'
+          import pathlib, hashlib, zipfile, shutil
+          p=pathlib.Path('.')
+          base=p/'SM-S908E_16_Opensource.zip'
+          a=p/'SM-S908E_16_Opensource.zip.part01'
+          b=p/'SM-S908E_16_Opensource.zip.part02'
+          if not base.exists():
+              for f,n in [(a,471859200),(b,122003315)]:
+                  if not f.is_file() or f.stat().st_size!=n:
+                      raise SystemExit('Missing or incorrect input: '+str(f))
+              with base.open('xb') as dst:
+                  for f in (a,b):
+                      with f.open('rb') as src: shutil.copyfileobj(src,dst)
+          if base.stat().st_size!=593862515:
+              raise SystemExit('Base size differs from archived parts')
+          delta=p/'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          for f in (base,delta):
+              if not f.is_file(): raise SystemExit('Missing: '+str(f))
+              h=hashlib.sha256()
+              with f.open('rb') as src:
+                  for block in iter(lambda:src.read(2**20),b''): h.update(block)
+              print(f'{f.name}: {f.stat().st_size} bytes SHA256={h.hexdigest()}')
+              with zipfile.ZipFile(f) as z:
+                  bad=z.testzip()
+                  if bad: raise SystemExit('CRC failure: '+bad)
+                  print('ZIP CRC PASS; entries:',len(z.infolist()))
+                  for entry in z.infolist()[:150]:
+                      print(entry.filename,entry.file_size)
+          print('SOURCE_PREFLIGHT_PASS (integrity only, not ABI or provenance verification)')
+          PY
