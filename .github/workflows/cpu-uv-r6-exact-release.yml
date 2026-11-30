@@ -141,7 +141,11 @@ jobs:
           modinfo module/crau_cpu_uv.ko | tee report/modinfo.txt
           test "$(modinfo -F vermagic module/crau_cpu_uv.ko)" = "$REL SMP preempt mod_unload modversions aarch64"
           modprobe --show-modversions module/crau_cpu_uv.ko | tee report/imports.txt
-          if grep -Eq '[[:space:]](bcmp|__log_write_mmio|__log_post_write_mmio|__tracepoint_rwmmio_write|__tracepoint_rwmmio_post_write)
+          if grep -Eq '[[:space:]](bcmp|__log_write_mmio|__log_post_write_mmio|__tracepoint_rwmmio_write|__tracepoint_rwmmio_post_write)$' report/imports.txt; then
+            echo 'Unexpected compiler or MMIO write dependency'; exit 1
+          fi
+          for f in original/*.ko; do modinfo -F vermagic "$f"; done | sort -u | tee report/stock-vermagic.txt
+          printf '%s\n' "$REL" > report/confirmed-device-uname.txt
           sha256sum module/crau_cpu_uv.ko | tee report/module-sha256.txt
       - name: Verify every import against original modules
         run: |
@@ -175,43 +179,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CRAU-CPU-UV-R6-readonly-candidate-NOT-FOR-INSTALLATION
-          path: module/crau_cpu_uv.ko
- report/imports.txt; then
-            echo 'Unexpected compiler or MMIO write dependency'; exit 1
-          fi
-          for f in original/*.ko; do modinfo -F vermagic "$f"; done | sort -u | tee report/stock-vermagic.txt
-          printf '%s\n' "$REL" > report/confirmed-device-uname.txt
-          sha256sum module/crau_cpu_uv.ko | tee report/module-sha256.txt
-      - name: Verify every import against original modules
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' | tee report/abi-gate.txt
-          import pathlib, subprocess, collections
-          def versions(p):
-              s=subprocess.check_output(["modprobe","--show-modversions",str(p)],text=True)
-              return {n:int(c,16) for c,n in (l.split()[:2] for l in s.splitlines() if l.strip())}
-          stock=collections.defaultdict(set)
-          for p in pathlib.Path("original").glob("*.ko"):
-              for n,c in versions(p).items(): stock[n].add(c)
-          required=versions(pathlib.Path("module/crau_cpu_uv.ko"))
-          assert required.get("module_layout")==0x7c24b32d
-          failed=False
-          for n,c in sorted(required.items()):
-              ok=stock[n]=={c}
-              print(("MATCH" if ok else "NOT_CORROBORATED"),n,hex(c))
-              failed |= not ok
-          if failed: raise SystemExit("ABI evidence incomplete; no deployment")
-          print("STATIC_ABI_MATCH_ONLY; ELECTRICAL_VALIDATION_NOT_PERFORMED")
-          PY
-      - name: Upload build evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: CRAU-CPU-UV-offline-build-evidence
-          path: report/
-      - name: Upload candidate for offline review only
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: CRAU-CPU-UV-offline-candidate-NOT-FOR-INSTALLATION
           path: module/crau_cpu_uv.ko
