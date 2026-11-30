@@ -1,0 +1,123 @@
+name: CRAU178 - Compare candidate with device originals
+on:
+  workflow_run:
+    workflows: ["CRAU177 - Native candidate build and ABI gate"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Obtain offline candidate and reference binaries
+        run: |
+          set -euo pipefail
+          mkdir -p report candidate
+          RUN_ID="${{ github.event.workflow_run.id }}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list --workflow gzh4-candidate-build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          fi
+          test -n "$RUN_ID"
+          gh run download "$RUN_ID" -n CRAU177-native-offline-evidence -D candidate
+          test -f candidate/ABI_GATE.txt
+          if ! gh release download gzh4-source -p CRAU163_Drivers_20261129_183402.tar.gz; then
+            gh release download gzh4-source -p ipam.ko -p gsim.ko || { echo 'BLOCKED: device-original binary archive or both original modules not present in private release' | tee report/result.txt; exit 1; }
+            test -f ipam.ko && test -f gsim.ko
+          fi
+      - name: Inspect ELF ABI without loading any module
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq kmod binutils
+          python3 - <<'PY'
+          import pathlib, tarfile, subprocess, hashlib, json, re, sys
+          out=pathlib.Path("report")
+          out.mkdir(exist_ok=True)
+          origdir=pathlib.Path("original")
+          origdir.mkdir(exist_ok=True)
+          archive=pathlib.Path("CRAU163_Drivers_20261129_183402.tar.gz")
+          names=("ipam","gsim")
+          wanted={name+".ko" for name in names}
+          found={name:{} for name in wanted}
+          if archive.exists():
+              with tarfile.open(archive,"r:gz") as tar:
+                  for m in tar:
+                      name=pathlib.PurePosixPath(m.name).name
+                      if name not in wanted or not m.isfile(): continue
+                      assert 0<m.size<64*1024*1024, "Unexpected module size"
+                      b=tar.extractfile(m).read()
+                      digest=hashlib.sha256(b).hexdigest()
+                      found[name].setdefault(digest,(b,[]))[1].append(m.name)
+          else:
+              for name in wanted:
+                  p=pathlib.Path(name)
+                  assert p.is_file(), "Original module missing: "+name
+                  b=p.read_bytes()
+                  found[name][hashlib.sha256(b).hexdigest()]=(b,[str(p)])
+          for name,variants in found.items():
+              assert len(variants)==1, "Missing or ambiguous original binary: "+name
+              digest,(data,paths)=next(iter(variants.items()))
+              (origdir/name).write_bytes(data)
+              (out/(name+".original-provenance.json")).write_text(json.dumps({"sha256":digest,"paths":paths},indent=2)+"\n")
+          def run(*args):
+              return subprocess.check_output(args,text=True).strip()
+          def query(p):
+              h=run("readelf","-h",str(p))
+              assert "AArch64" in h and "REL (Relocatable file)" in h and "ELF64" in h and "little endian" in h,p
+              def crc_map(flag):
+                  result={}
+                  for line in run("modprobe",flag,str(p)).splitlines():
+                      fields=line.split()
+                      assert len(fields)==2 and re.fullmatch(r"0x[0-9a-fA-F]+",fields[0]), (flag,line)
+                      crc,sym=fields
+                      assert sym not in result, (flag,sym)
+                      result[sym]=f"{int(crc,16):08x}"
+                  assert result,(flag,str(p))
+                  return result
+              meta={k:run("modinfo","-F",k,str(p)) for k in ("name","vermagic","depends","license","signer","sig_key","sig_hashalgo")}
+              meta["depends"]=",".join(sorted(filter(None,meta["depends"].split(","))))
+              imports=crc_map("--show-modversions")
+              exports=crc_map("--show-exports")
+              assert "module_layout" in imports
+              # Refuse to infer export CRC equality when kmod cannot read actual CRCs.
+              assert any(int(v,16) for v in exports.values()), "Export CRCs not available"
+              return {"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"meta":meta,"imports":imports,"exports":exports}
+          issues=[]
+          for name in names:
+              o=query(origdir/(name+".ko"))
+              matches=list(pathlib.Path("candidate").rglob(name+".ko"))
+              assert len(matches)==1, "Missing or ambiguous candidate: "+name
+              c=query(matches[0])
+              for kind,record in (("original",o),("candidate",c)):
+                  (out/(name+"."+kind+".json")).write_text(json.dumps(record,indent=2,sort_keys=True)+"\n")
+              for key in ("name","vermagic","depends","license"):
+                  if o["meta"][key]!=c["meta"][key]:
+                      issues.append(f"{name} metadata {key}: {o['meta'][key]!r} != {c['meta'][key]!r}")
+              for field in ("imports","exports"):
+                  a,b=o[field],c[field]
+                  for sym in sorted(a.keys()|b.keys()):
+                      if a.get(sym)!=b.get(sym):
+                          issues.append(f"{name} {field} {sym}: {a.get(sym)} != {b.get(sym)}")
+              print(name,"original imports",len(o["imports"]),"exports",len(o["exports"]),"candidate imports",len(c["imports"]),"exports",len(c["exports"]))
+              print(name,"signature original/candidate",repr(o["meta"]["signer"]),repr(c["meta"]["signer"]))
+              if name=="ipam" and o["sha256"]==c["sha256"]: issues.append("IPA candidate is byte-identical to original; modification not demonstrated")
+          result=("ABI_COMPARISON_FAIL\n"+"\n".join(issues)) if issues else "ABI_COMPARISON_PASS: metadata and kmod-readable import/export symbol CRCs match supplied original binaries."
+          result+="\nNo module load performed. Signature trust, actual modified behavior and runtime safety are not established. NOT INSTALLABLE."
+          (out/"result.txt").write_text(result+"\n")
+          print(result)
+          sys.exit(bool(issues))
+          PY
+      - name: Upload comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU178-device-abi-evidence
+          path: report/
+          if-no-files-found: warn
