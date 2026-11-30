@@ -1,0 +1,72 @@
+name: CRAU CPU UV R4 - EPSS device-tree and vermagic audit
+on:
+  push:
+    branches: [cpu-uv-r1-offline-review]
+    paths: ['.github/workflows/cpu-uv-r4-epss-dt-vermagic.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Restore exact GZH4 sources and stock archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p src evidence
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip -p S22_U10_Undervolt_20261124_110744.tar.gz
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+      - name: Audit b0q EPSS topology, voltage providers and module release
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,re,tarfile,collections
+          root=pathlib.Path("src/kernel_platform/msm-kernel")
+          ev=pathlib.Path("evidence")
+          terms=re.compile(r"cpufreq-hw-epss|cpufreq-hw|qcom,lut-row-size|qcom,lut-max-entries|cpu-supply|cpucp|cprh?|voltage|regulator|epss",re.I)
+          files=list((root/"arch/arm64/boot/dts/samsung/rainbow/b0q").rglob("*")) if (root/"arch/arm64/boot/dts/samsung/rainbow/b0q").exists() else []
+          with (ev/"b0q-device-tree.txt").open("w") as out:
+              for p in files:
+                  if not p.is_file() or p.suffix not in (".dts",".dtsi"): continue
+                  lines=p.read_text(errors="replace").splitlines()
+                  hits=[i for i,x in enumerate(lines) if terms.search(x)]
+                  if not hits: continue
+                  print(f"\n=== {p} ===",file=out)
+                  seen=set()
+                  for i in hits:
+                      for n in range(max(0,i-5),min(len(lines),i+9)):
+                          if n not in seen: print(f"{n+1}: {lines[n]}",file=out);seen.add(n)
+          # Exact source references: shared-rail has only the operations present in code.
+          rx=re.compile(r"SCMI_PROTOCOL_SHARED_RAIL|L3_BOOST_MSG_ID|SILVER_CORE_BOOST_MSG_ID|set_shared_rail_boost|SET_IPC_THRESH|SET_EFREQ_THRESH|SET_HYSTERESIS|REG_VOLT_LUT|REG_PERF_STATE|writel(_relaxed)?\(",re.I)
+          with (ev/"voltage-and-scmi-source-map.txt").open("w") as out:
+              for p in root.rglob("*"):
+                  if not p.is_file() or p.suffix not in (".c",".h"): continue
+                  if not re.search(r"cpufreq|shared.?rail|c1dcvs|cpr|cpucp|scmi",p.name,re.I): continue
+                  lines=p.read_text(errors="replace").splitlines()
+                  hits=[i for i,x in enumerate(lines) if rx.search(x)]
+                  if hits:
+                      print(f"\n=== {p} ===",file=out)
+                      for i in hits: print(f"{i+1}: {lines[i]}",file=out)
+          archive=pathlib.Path("S22_U10_Undervolt_20261124_110744.tar.gz")
+          with tarfile.open(archive) as t, (ev/"stock-archive-inventory.txt").open("w") as out:
+              for m in t.getmembers():
+                  if re.search(r"cpucp|devcfg|cpr|scmi|epss|voltage|\.mbn$|\.img$|\.dtb(o)?$|config\.gz",m.name,re.I):
+                      print(f"{m.name}\t{m.size}",file=out)
+          # Record build's release string and exact user-reported GZH4 release for explicit comparison.
+          (ev/"vermagic-comparison.txt").write_text(
+              "Previously reported device uname -r: 5.10.236-android12-9-31998796-abS908EXXSEGZH4\n"
+              "R2 module vermagic from build log: 5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\n"
+              "STATUS: RELEASE STRING DIFFERS BY '-gki-'; DO NOT INSTALL UNTIL DEVICE 'uname -r' AND MODULE VERMAGIC ARE EXACTLY RECONCILED.\n")
+          print((ev/"vermagic-comparison.txt").read_text())
+          print("B0Q_DT_MATCH_FILES",len(files))
+          PY
+      - name: Upload audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-CPU-UV-R4-EPSS-DT-vermagic-evidence
+          path: evidence/
