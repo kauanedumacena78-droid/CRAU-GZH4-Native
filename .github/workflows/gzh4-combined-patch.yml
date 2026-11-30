@@ -1,0 +1,113 @@
+name: CRAU176 - Combined IPA GSI native candidate
+on:
+  push:
+    paths:
+      - '.github/workflows/gzh4-combined-patch.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Obtain exact source archives
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+      - name: Generate gated native patches and verify rollback
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, tarfile, zipfile, re, difflib, subprocess, hashlib
+          root=pathlib.Path("tree")
+          report=pathlib.Path("report")
+          root.mkdir(exist_ok=True)
+          report.mkdir(exist_ok=True)
+          prefix="vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/"
+          names={prefix+x for x in ("ipa_pm.c","ipa_pm.h","ipa_dp.c","rmnet_ipa.c")}
+          sources={}
+          with zipfile.ZipFile("SM-S908E_16_Opensource.zip") as z, z.open("Kernel.tar.gz") as f, tarfile.open(fileobj=f,mode="r|*") as t:
+              for m in t:
+                  n=m.name.removeprefix("./")
+                  if m.isfile() and n in names:
+                      sources[n]=t.extractfile(m).read().decode("utf-8")
+          assert set(sources)==names
+          with zipfile.ZipFile("SM-S908E_16_Opensource_S908EXXSEGZH4.zip") as z,z.open("S908EXXSEGZH4_kernel.tar.gz") as f,tarfile.open(fileobj=f,mode="r|*") as t:
+              for m in t:
+                  n=m.name.removeprefix("./").removeprefix("Kernel/")
+                  if m.isfile() and n in names:
+                      sources[n]=t.extractfile(m).read().decode("utf-8")
+          for n,s in sources.items():
+              p=root/n
+              p.parent.mkdir(parents=True,exist_ok=True)
+              p.write_text(s)
+              print("SOURCE",n,hashlib.sha256(s.encode()).hexdigest())
+          def save_patch(n,changed,tag):
+              orig=sources[n]
+              assert changed!=orig
+              patch="".join(difflib.unified_diff(orig.splitlines(True),changed.splitlines(True),fromfile="a/"+n,tofile="b/"+n))
+              (report/(tag+".patch")).write_text(patch)
+              print(patch)
+              return patch
+          n=prefix+"ipa_pm.c"
+          s=sources[n]
+          assert re.search(r"^#define\s+IPA_PM_DEFERRED_TIMEOUT\s+100\b",sources[prefix+"ipa_pm.h"],re.M)
+          assert re.search(r"\bIPA_PM_GROUP_APPS\s*,",sources[prefix+"ipa_pm.h"])
+          needle="delay = IPA_PM_DEFERRED_TIMEOUT;"
+          assert s.count(needle)==2
+          replacement=needle+"\n#ifdef CRAU_IPA_APPS_EXPERIMENT\n\t\tif (client->group == IPA_PM_GROUP_APPS &&\n\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_VIRTUAL &&\n\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_EMULATION)\n\t\t\tdelay = 75;\n#endif"
+          p1=save_patch(n,s.replace(needle,replacement),"01-ipa-apps-75ms")
+          n=prefix+"ipa_dp.c"
+          s=sources[n]
+          m=re.search(r"^static int ipa_gsi_setup_event_ring\s*\([^;{}]*\)\s*\{.*?^\}",s,re.M|re.S)
+          assert m, "Event-ring definition not found"
+          body=m.group(0)
+          (report/"original-ring-function.txt").write_text(body+"\n")
+          print("ORIGINAL_RING_FUNCTION\n"+body)
+          # Only change a local event-ring property immediately before a verified new allocation.
+          # No call to set/reset a live ring. No direct hardware writes.
+          calls=list(re.finditer(r"^([ \t]*)(?:[A-Za-z_][A-Za-z_0-9]*\s*=\s*)?gsi_alloc_evt_ring\s*\(\s*&([A-Za-z_][A-Za-z_0-9]*)\s*,",body,re.M))
+          assert len(calls)==1, "Ambiguous/new-ring allocation shape; inspect original-ring-function"
+          call=calls[0]
+          var=call.group(2)
+          assert re.search(r"\b"+re.escape(var)+r"\.int_modt\s*=",body[:call.start()]), "No verified moderation assignment before allocation"
+          assert "ep->client" in body, "Endpoint selection not established"
+          assert all(x in s for x in ("IPA_CLIENT_APPS_WAN_CONS","IPA_CLIENT_APPS_WAN_COAL_CONS"))
+          insertion=("#ifdef CRAU_GSI_WAN_EXPERIMENT\n"
+              "\tif ((ep->client == IPA_CLIENT_APPS_WAN_CONS ||\n"
+              "\t     ep->client == IPA_CLIENT_APPS_WAN_COAL_CONS) &&\n"
+              "\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_VIRTUAL &&\n"
+              "\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_EMULATION &&\n"
+              "\t    "+var+".int_modt == 16)\n"
+              "\t\t"+var+".int_modt = 24;\n"
+              "#endif\n")
+          changed=s[:m.start()+call.start()]+insertion+s[m.start()+call.start():]
+          assert changed.replace(insertion,"",1)==s
+          p2=save_patch(n,changed,"02-gsi-wan-24cycles")
+          combined=report/"CRAU176-combined.patch"
+          combined.write_text(p1+p2)
+          # Verify both forward application and rollback against original source.
+          def git_apply(*args):
+              subprocess.run(["git","apply",*args,str(combined.resolve())],cwd=root,check=True)
+          git_apply("--check")
+          git_apply()
+          git_apply("--reverse","--check")
+          git_apply("--reverse")
+          for n,s in sources.items():
+              assert (root/n).read_text()==s,n
+          print("COMBINED_PATCH_FORWARD_AND_REVERSE_PASS")
+          print("Both flags off by default; source patches only, no compiler or device validation.")
+          PY
+      - name: Upload source evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU176-native-candidate
+          path: report/
+          if-no-files-found: warn
