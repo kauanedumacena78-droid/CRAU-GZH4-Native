@@ -9,14 +9,14 @@ permissions:
   actions: read
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Obtain offline candidate and reference binaries
+      - name: Obtain offline candidate evidence
         run: |
           set -euo pipefail
           mkdir -p report candidate
@@ -27,45 +27,21 @@ jobs:
           test -n "$RUN_ID"
           gh run download "$RUN_ID" -n CRAU177-native-offline-evidence -D candidate
           test -f candidate/ABI_GATE.txt
-          if ! gh release download gzh4-source -p CRAU163_Drivers_20261129_183402.tar.gz; then
-            gh release download gzh4-source -p ipam.ko -p gsim.ko || { echo 'BLOCKED: device-original binary archive or both original modules not present in private release' | tee report/result.txt; exit 1; }
-            test -f ipam.ko && test -f gsim.ko
-          fi
+          grep -q '^PASS:' candidate/ABI_GATE.txt
       - name: Inspect ELF ABI without loading any module
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq kmod binutils
           python3 - <<'PY'
-          import pathlib, tarfile, subprocess, hashlib, json, re, sys
+          import pathlib, subprocess, hashlib, json, re, sys
           out=pathlib.Path("report")
           out.mkdir(exist_ok=True)
-          origdir=pathlib.Path("original")
-          origdir.mkdir(exist_ok=True)
-          archive=pathlib.Path("CRAU163_Drivers_20261129_183402.tar.gz")
           names=("ipam","gsim")
-          wanted={name+".ko" for name in names}
-          found={name:{} for name in wanted}
-          if archive.exists():
-              with tarfile.open(archive,"r:gz") as tar:
-                  for m in tar:
-                      name=pathlib.PurePosixPath(m.name).name
-                      if name not in wanted or not m.isfile(): continue
-                      assert 0<m.size<64*1024*1024, "Unexpected module size"
-                      b=tar.extractfile(m).read()
-                      digest=hashlib.sha256(b).hexdigest()
-                      found[name].setdefault(digest,(b,[]))[1].append(m.name)
-          else:
-              for name in wanted:
-                  p=pathlib.Path(name)
-                  assert p.is_file(), "Original module missing: "+name
-                  b=p.read_bytes()
-                  found[name][hashlib.sha256(b).hexdigest()]=(b,[str(p)])
-          for name,variants in found.items():
-              assert len(variants)==1, "Missing or ambiguous original binary: "+name
-              digest,(data,paths)=next(iter(variants.items()))
-              (origdir/name).write_bytes(data)
-              (out/(name+".original-provenance.json")).write_text(json.dumps({"sha256":digest,"paths":paths},indent=2)+"\n")
+          # Reference extracted offline with kmod 34.2 from the two user-supplied device binaries.
+          # SHA256 of canonical JSON maps (symbol -> normalized 8-digit CRC), not just symbol counts.
+          reference=json.loads("{\"ipam\":{\"exports\":{\"count\":132,\"sha256\":\"8e3d98b0e73bb95fd03644e308728970230135a28a44d9ec23f936bb9a3ef96a\"},\"imports\":{\"count\":374,\"sha256\":\"7f8a920608e1efaae243096ca518867367860e20f8dd93038312789256d4fdfd\"},\"meta\":{\"depends\":\"gsim,ipa_fmwk,mdt_loader,mhi,qcom-scm,qcom_ipc_logging,qmi_helpers,rproc_qcom_common,smem\",\"license\":\"GPL v2\\nGPL v2\\nGPL v2\\nGPL v2\",\"name\":\"ipam\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0dd9570852e530d43eefe038629117e714fe6687c44ea5427fa100e9ef85edf0\"},\"gsim\":{\"exports\":{\"count\":78,\"sha256\":\"c4a149df3afcb9fb4aa0274308f431c6a244336b3f62d3416fd3441f3e97a19f\"},\"imports\":{\"count\":69,\"sha256\":\"e365107fa39e2d1c91c4baf9560abe72a01992602e91c14e5035be9d088c453e\"},\"meta\":{\"depends\":\"qcom_ipc_logging\",\"license\":\"GPL v2\",\"name\":\"gsim\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0ef37d4900bcc5b2c9608e8611d96ac314ddeb8b97692f272b5bd01fbd3a739c\"}}")
+          (out/"device-reference.json").write_text(json.dumps(reference,indent=2,sort_keys=True)+"\n")
           def run(*args):
               return subprocess.check_output(args,text=True).strip()
           def query(p):
@@ -89,26 +65,26 @@ jobs:
               # Refuse to infer export CRC equality when kmod cannot read actual CRCs.
               assert any(int(v,16) for v in exports.values()), "Export CRCs not available"
               return {"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"meta":meta,"imports":imports,"exports":exports}
+          def digest_map(a):
+              return {"count":len(a),"sha256":hashlib.sha256(json.dumps(a,sort_keys=True,separators=(",",":")).encode()).hexdigest()}
           issues=[]
           for name in names:
-              o=query(origdir/(name+".ko"))
-              matches=list(pathlib.Path("candidate").rglob(name+".ko"))
-              assert len(matches)==1, "Missing or ambiguous candidate: "+name
+              o=reference[name]
+              matches=list(pathlib.Path("candidate/UNVALIDATED_OFFLINE_ONLY").glob(name+".ko"))
+              assert len(matches)==1, "Missing candidate: "+name
               c=query(matches[0])
-              for kind,record in (("original",o),("candidate",c)):
-                  (out/(name+"."+kind+".json")).write_text(json.dumps(record,indent=2,sort_keys=True)+"\n")
+              (out/(name+".candidate.json")).write_text(json.dumps(c,indent=2,sort_keys=True)+"\n")
               for key in ("name","vermagic","depends","license"):
                   if o["meta"][key]!=c["meta"][key]:
                       issues.append(f"{name} metadata {key}: {o['meta'][key]!r} != {c['meta'][key]!r}")
               for field in ("imports","exports"):
-                  a,b=o[field],c[field]
-                  for sym in sorted(a.keys()|b.keys()):
-                      if a.get(sym)!=b.get(sym):
-                          issues.append(f"{name} {field} {sym}: {a.get(sym)} != {b.get(sym)}")
-              print(name,"original imports",len(o["imports"]),"exports",len(o["exports"]),"candidate imports",len(c["imports"]),"exports",len(c["exports"]))
+                  actual=digest_map(c[field])
+                  print(name,field,"expected",o[field],"actual",actual)
+                  if o[field]!=actual:
+                      issues.append(f"{name} {field} CRC map differs: {o[field]} != {actual}")
               print(name,"signature original/candidate",repr(o["meta"]["signer"]),repr(c["meta"]["signer"]))
               if name=="ipam" and o["sha256"]==c["sha256"]: issues.append("IPA candidate is byte-identical to original; modification not demonstrated")
-          result=("ABI_COMPARISON_FAIL\n"+"\n".join(issues)) if issues else "ABI_COMPARISON_PASS: metadata and kmod-readable import/export symbol CRCs match supplied original binaries."
+          result=("ABI_COMPARISON_FAIL\n"+"\n".join(issues)) if issues else "ABI_COMPARISON_PASS: metadata and canonical import/export CRC map digests match supplied device-original references."
           result+="\nNo module load performed. Signature trust, actual modified behavior and runtime safety are not established. NOT INSTALLABLE."
           (out/"result.txt").write_text(result+"\n")
           print(result)
