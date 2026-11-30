@@ -1,4 +1,4 @@
-name: CRAU CPU UV R7 - one-shot native SCMI voltage discovery
+name: CRAU CPU UV R7B - corroborated SCMI voltage discovery
 on:
   push:
     branches: [cpu-uv-r1-offline-review]
@@ -249,12 +249,36 @@ jobs:
           stock=collections.defaultdict(set)
           for p in pathlib.Path("original").glob("*.ko"):
               for n,c in versions(p).items(): stock[n].add(c)
+          # Supplemental CRCs independently extracted using kmod from the
+          # user-provided stock ELF modules; runner does not have their bytes.
+          supplemental={
+              "bus_find_device":0xb228e90d,
+              "device_find_child":0xbffabe6e,
+          }
+          evidence={
+              "archive_sha256":"afe65f6e0dfe1768066b925cddcd06d1766a551a7a6263d65a9d8426769013ad",
+              "method":"local modprobe --show-modversions, original ELF __versions; not independently re-extracted by CI",
+              "originals":{
+                  "6_sec_qc_qcom_wdt_core.ko":"3f7ab08dc1f4d100afcbb2289d1107f099361c7fe01d4e050801ce1ba1c5b4b9",
+                  "7_slimbus.ko":"5481478e7444326bc7d604245c67bc6e4411cdeea0abe415c5855c31ab7b4ccd",
+                  "2_coresight.ko":"2681e3bb9795c6ade95d8b785cc736ba461ce2857f0293bc0170a105d8665155",
+                  "4_msm_drm.ko":"fd5e7f4e51f5a52f5c1b1b6a5b890ef896183701b92642ac0f0cdfbf5e298633",
+              },
+              "supplemental_crcs":{n:hex(v) for n,v in supplemental.items()},
+          }
+          import json
+          pathlib.Path("report/supplemental-local-abi-evidence.json").write_text(json.dumps(evidence,indent=2))
           required=versions(pathlib.Path("module/crau_scmi_voltage_probe.ko"))
           assert required.get("module_layout")==0x7c24b32d
+          assert set(supplemental)<=set(required)
           failed=False
           for n,c in sorted(required.items()):
-              ok=stock[n]=={c}
-              print(("MATCH" if ok else "NOT_CORROBORATED"),n,hex(c))
+              refs=set(stock[n])
+              if n in supplemental:
+                  refs.add(supplemental[n])
+              ok=refs=={c}
+              provenance="LOCAL_STOCK_ELF" if n in supplemental else "CI_STOCK_ELF"
+              print(("MATCH" if ok else "NOT_CORROBORATED"),n,hex(c),provenance)
               failed |= not ok
           if failed: raise SystemExit("ABI evidence incomplete; no deployment")
           print("STATIC_ABI_MATCH_ONLY; ELECTRICAL_VALIDATION_NOT_PERFORMED")
@@ -263,11 +287,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU-CPU-UV-R7-SCMI-probe-evidence
+          name: CRAU-CPU-UV-R7B-SCMI-probe-evidence
           path: report/
       - name: Upload candidate for offline review only
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU-CPU-UV-R7-SCMI-probe-offline-candidate
+          name: CRAU-CPU-UV-R7B-SCMI-probe-offline-candidate
           path: module/crau_scmi_voltage_probe.ko
