@@ -14,6 +14,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Reclaim runner-only unused SDK disk space
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          df -h .
       - name: Restore exact official kernel tree
         run: |
           set -euo pipefail
@@ -72,6 +78,24 @@ jobs:
           grep -q 'clang version 12\.0\.5' report/clang-version.txt
           grep -q 'r416183b' report/clang-version.txt
           df -h .
+      - name: Supply missing Samsung host build tools
+        run: |
+          set -euo pipefail
+          W="$PWD/src/kernel_platform/build/build-tools/path/linux-x86"
+          test -d "$W"
+          # Source archive supplies wrappers but not the vendor prebuilt host executables.
+          # Replace only these runner-local wrappers with installed host tools.
+          for tool in bison flex m4; do
+            test -x "/usr/bin/$tool"
+            if [ -e "$W/$tool" ] || [ -L "$W/$tool" ]; then
+              ls -l "$W/$tool"
+              rm "$W/$tool"
+            fi
+            ln -s "/usr/bin/$tool" "$W/$tool"
+            "$W/$tool" --version | sed -n '1p'
+          done
+          echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
+          df -h .
       - name: Attempt stock Samsung native build
         run: |
           set -euo pipefail
@@ -86,6 +110,7 @@ jobs:
           export MODNAME=audio_dlkm
           export KBUILD_EXT_MODULES="../vendor/qcom/opensource/datarmnet-ext/wlan ../vendor/qcom/opensource/datarmnet/core ../vendor/qcom/opensource/mmrm-driver ../vendor/qcom/opensource/audio-kernel ../vendor/qcom/opensource/camera-kernel ../vendor/qcom/opensource/display-drivers/msm"
           export HERMETIC_TOOLCHAIN=0
+          export SOURCE_DATE_EPOCH=$(date -u -d '2026-08-18 11:50:47 UTC' +%s)
           export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
           mkdir -p "$ANDROID_PRODUCT_OUT"
           RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
