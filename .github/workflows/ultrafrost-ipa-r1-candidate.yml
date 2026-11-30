@@ -1,0 +1,318 @@
+name: UltraFrost IPA R1 - GZH4 offline candidate
+on:
+  push:
+    branches: [ultrafrost-ipa-r1-candidate]
+    paths:
+      - '.github/workflows/ultrafrost-ipa-r1-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reclaim runner-only unused SDK disk space
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          df -h .
+      - name: Restore exact official kernel tree
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          mkdir -p src report
+          unzip -p SM-S908E_16_Opensource.zip README_Kernel.txt | tee report/README_Kernel.txt
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.txt | tee report/README_GZH4.txt
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          rm SM-S908E_16_Opensource.zip SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          test -f src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+          test -f src/kernel_platform/build/android/prepare_vendor.sh
+          df -h .
+          du -sh src
+          echo 'GZH4_TREE_RESTORED'
+      - name: Prepare bounded UltraFrost IPA candidate in disposable source tree
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, hashlib, difflib
+          p=pathlib.Path("src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c")
+          old=p.read_text()
+          header=p.with_name("ipa_pm.h").read_text()
+          report=pathlib.Path("report")
+          report.mkdir(exist_ok=True)
+          (report/"ipa-original.sha256").write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"\n")
+          (report/"ipa_pm.original.c").write_text(old)
+          assert "uf_defer_ms" not in old, "already patched"
+          assert re.search(r"^\s*#\s*define\s+IPA_PM_DEFERRED_TIMEOUT\s+100\s*(?:/\*.*?\*/)?$", header+"\n"+old, re.M), "stock constant not established"
+          assert re.search(r"\bint\s+ipa_pm_deferred_deactivate\s*\(\s*u32\s+\w+\s*\)\s*\{",old), "signature mismatch"
+          for token in ("spin_lock_irqsave","spin_unlock_irqrestore","queue_delayed_work","IPA_PM_ACTIVATED_PENDING_DEACTIVATION","IPA_PM_ACTIVATED_PENDING_RESCHEDULE","ipa_pm_deactivate_sync","ipa_pm_deactivate_all_deferred","msecs_to_jiffies"):
+              assert token in old, "missing anchor "+token
+          mask=re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|^[ \t]*#(?:[^\n\\]|\\[^\n]|\\\n)*',re.S|re.M)
+          spans=[(m.start(),m.end()) for m in mask.finditer(old)]
+          matches=[m for m in re.finditer(r"\bIPA_PM_DEFERRED_TIMEOUT\b",old) if not any(a<=m.start()<b for a,b in spans)]
+          assert matches, "no runtime timeout uses"
+          for m in matches:
+              line=old[old.rfind("\n",0,m.start())+1:old.find("\n",m.end()) if "\n" in old[m.end():] else len(old)]
+              assert re.search(r"(?:\bdelay\s*=|msecs_to_jiffies\s*\()\s*IPA_PM_DEFERRED_TIMEOUT\b",line), "unreviewed timeout expression: "+line.strip()
+          assert any(m.start()>old.find("int ipa_pm_deferred_deactivate") for m in matches)
+          new=old
+          for m in reversed(matches):
+              new=new[:m.start()]+"READ_ONCE(uf_defer_ms)"+new[m.end():]
+          assert re.search(r'^\s*#\s*include\s+[<"]ipa_pm\.h[>"]\s*
+        run: |
+          set -euo pipefail
+          D=src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3
+          grep -n -A 100 -B 8 'static int ipa_gsi_setup_event_ring(' "$D/ipa_dp.c" | tee report/gsi-ring-context.txt
+          grep -n -A 7 -B 7 -E 'int_modt[[:space:]]*=|int_modc[[:space:]]*=' "$D/ipa_dp.c" "$D/rmnet_ipa.c" | tee report/gsi-mod-context.txt
+          grep -n -E 'EXT_MODULES|CLANG_PREBUILT_BIN|HERMETIC_TOOLCHAIN|BUILDTOOLS_PREBUILT_BIN|DEFCONFIG' src/kernel_platform/msm-kernel/build.config* > report/build-config-matches.txt || true
+          cat report/build-config-matches.txt
+          find src/kernel_platform -maxdepth 5 -type d \( -name 'prebuilts*' -o -name 'clang-r416183b' -o -name 'build-tools' \) | tee report/prebuilts.txt
+      - name: Install Linux build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio rsync lz4 kmod python-is-python3
+      - name: Acquire exact Google Clang revision
+        run: |
+          set -euo pipefail
+          DEST="$PWD/src/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b"
+          if [ ! -x "$DEST/bin/clang" ]; then
+            mkdir -p "$DEST"
+            BASE=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            REV=3f17560d9bd078537f29294c2bcf80b591821a09
+            if curl --fail --location --retry 2 --max-time 600 "$BASE/+archive/$REV/clang-r416183b.tar.gz" -o "$RUNNER_TEMP/clang-r416183b.tar.gz" && tar -tzf "$RUNNER_TEMP/clang-r416183b.tar.gz" >/dev/null; then
+              tar -xzf "$RUNNER_TEMP/clang-r416183b.tar.gz" -C "$DEST"
+              rm "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            else
+              git init "$RUNNER_TEMP/aosp-clang"
+              git -C "$RUNNER_TEMP/aosp-clang" remote add origin "$BASE"
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout init --cone
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout set clang-r416183b
+              git -C "$RUNNER_TEMP/aosp-clang" fetch --depth=1 --filter=blob:none origin "$REV"
+              git -C "$RUNNER_TEMP/aosp-clang" checkout --detach FETCH_HEAD
+              test "$(git -C "$RUNNER_TEMP/aosp-clang" rev-parse HEAD)" = "$REV"
+              cp -a "$RUNNER_TEMP/aosp-clang/clang-r416183b/." "$DEST/"
+              rm -rf "$RUNNER_TEMP/aosp-clang" "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            fi
+          fi
+          "$DEST/bin/clang" --version | tee report/clang-version.txt
+          grep -q 'clang version 12\.0\.5' report/clang-version.txt
+          grep -q 'r416183b' report/clang-version.txt
+          df -h .
+      - name: Supply missing Samsung host build tools
+        run: |
+          set -euo pipefail
+          W="$PWD/src/kernel_platform/build/build-tools/path/linux-x86"
+          test -d "$W"
+          # Source archive supplies wrappers but not the vendor prebuilt host executables.
+          # Replace only these runner-local wrappers with installed host tools.
+          for tool in bison flex m4; do
+            test -x "/usr/bin/$tool"
+            if [ -e "$W/$tool" ] || [ -L "$W/$tool" ]; then
+              ls -l "$W/$tool"
+              rm "$W/$tool"
+            fi
+            ln -s "/usr/bin/$tool" "$W/$tool"
+            "$W/$tool" --version | sed -n '1p'
+          done
+          echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
+          df -h .
+      - name: CRAU R5 - provision additional runner-only swap
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          F="$RUNNER_TEMP/crau-r5.swap"
+          test ! -e "$F"
+          available=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')
+          # Reserve at least 16 GiB of free disk at this point after allocating 8 GiB.
+          test "$available" -ge 25165824 || { echo "CRAU_R5_BLOCKED: insufficient disk for additional swap"; exit 1; }
+          free -m | tee report/swap-before.txt
+          sudo install -m 600 /dev/null "$F"
+          sudo dd if=/dev/zero of="$F" bs=1M count=8192 conv=fsync status=progress
+          sudo mkswap "$F"
+          sudo swapon "$F"
+          swapon --show --bytes | tee report/swap-active.txt
+          swapon --show=NAME --noheadings | grep -Fx "$F"
+          free -m | tee report/swap-after.txt
+          df -h . "$RUNNER_TEMP" | tee report/disk-after-swap.txt
+          echo "CRAU_R5_SWAP_READY: 8 GiB additional swap; runner-only"
+      - name: CRAU R5 - constrain LLD and inspect runner resources
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          B="$PWD/src/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin"
+          P="$B/ld.lld"
+          R="$B/ld.lld.crau-original"
+          test -x "$P"
+          test ! -e "$R" && test ! -L "$R"
+          if [ -L "$P" ]; then
+            ln -s "$(readlink "$P")" "$R"
+          else
+            ln "$P" "$R"
+          fi
+          "$P" --version | tee report/lld-version.txt
+          "$P" --help > report/lld-help.txt
+          grep -q -- '--threads=' report/lld-help.txt
+          grep -q -- '--thinlto-jobs=' report/lld-help.txt
+          ORIG_SHA=$(sha256sum "$R" | awk '{print $1}')
+          printf '%s\n' "$ORIG_SHA" > report/lld-original.sha256
+          cat > "$B/.ld.lld.crau-wrapper" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          here=${0%/*}
+          if [ "$here" = "$0" ]; then here=$(dirname "$(command -v "$0")"); fi
+          real="$here/ld.lld.crau-original"
+          for arg in "$@"; do
+            case "$arg" in
+              --version|--help|--help-hidden|-v) exec -a ld.lld "$real" "$@" ;;
+              --threads=*|--thinlto-jobs=*) echo "CRAU: unexpected explicit LLD parallelism option: $arg" >&2; exit 2 ;;
+            esac
+          done
+          printf 'CRAU_LLD_START threads=1 thinlto_jobs=1 %s\n' "$(date -u +%FT%TZ)" >&2
+          exec -a ld.lld "$real" --threads=1 --thinlto-jobs=1 "$@"
+          SH
+          chmod 755 "$B/.ld.lld.crau-wrapper"
+          mv -f "$B/.ld.lld.crau-wrapper" "$P"
+          test "$(sha256sum "$R" | awk '{print $1}')" = "$ORIG_SHA"
+          "$P" --version | cmp - report/lld-version.txt
+          for mode in native thin full; do
+            extra=()
+            if [ "$mode" != native ]; then extra+=("-flto=$mode"); fi
+            printf 'int crau_lld_preflight;\n' | "$B/clang" --target=aarch64-linux-gnu "${extra[@]}" -x c -c -o report/lld-preflight.o -
+            "$P" -r -o report/lld-preflight-linked.o report/lld-preflight.o
+            "$B/llvm-readelf" -h report/lld-preflight-linked.o | tee "report/lld-preflight-$mode-elf.txt"
+          done
+          rm report/lld-preflight.o report/lld-preflight-linked.o
+          {
+            date -u +%FT%TZ
+            nproc
+            free -m
+            df -h .
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+            cat /proc/self/cgroup
+          } | tee report/runner-resources-initial.txt
+          cat > "$RUNNER_TEMP/crau-resource-monitor.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -u
+          while :; do
+            printf 'CRAU_RESOURCE %s\n' "$(date -u +%FT%TZ)"
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo || true
+            cg=$(awk -F: '$1==0{print $3}' /proc/self/cgroup)
+            for root in "/sys/fs/cgroup$cg" /sys/fs/cgroup; do
+              for f in memory.current memory.max memory.events; do
+                if [ -r "$root/$f" ]; then printf '%s: ' "$root/$f"; tr '\n' ' ' < "$root/$f"; printf '\n'; fi
+              done
+              [ "$root" != /sys/fs/cgroup ] || break
+            done
+            if [ -r /proc/pressure/memory ]; then cat /proc/pressure/memory; fi
+            df -h . | tail -n 1
+            sleep 20
+          done
+          SH
+          chmod 755 "$RUNNER_TEMP/crau-resource-monitor.sh"
+      - name: Attempt patched Samsung native build
+        timeout-minutes: 150
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/report"
+          bash "$RUNNER_TEMP/crau-resource-monitor.sh" > >(tee -a "$PWD/report/runner-resources-build.txt") 2>&1 &
+          CRAU_MON=$!
+          trap 'kill "$CRAU_MON" 2>/dev/null || true; wait "$CRAU_MON" 2>/dev/null || true' EXIT
+          ROOT="$PWD"
+          cd src
+          export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
+          export CHIPSET_NAME=waipio TARGET_PRODUCT=gki TARGET_BOARD_PLATFORM=gki
+          export ANDROID_BUILD_TOP="$PWD"
+          export ANDROID_PRODUCT_OUT="$PWD/out/target/product/b0q"
+          export OUT_DIR="$PWD/out/msm-waipio-waipio-gki"
+          export KBUILD_EXTRA_SYMBOLS="$PWD/out/vendor/qcom/opensource/mmrm-driver/Module.symvers"
+          export MODNAME=audio_dlkm
+          export KBUILD_EXT_MODULES="../vendor/qcom/opensource/datarmnet-ext/wlan ../vendor/qcom/opensource/datarmnet/core ../vendor/qcom/opensource/mmrm-driver ../vendor/qcom/opensource/audio-kernel ../vendor/qcom/opensource/camera-kernel ../vendor/qcom/opensource/display-drivers/msm"
+          export HERMETIC_TOOLCHAIN=0
+          export SOURCE_DATE_EPOCH=$(date -u -d '2026-08-18 11:50:47 UTC' +%s)
+          export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          mkdir -p "$ANDROID_PRODUCT_OUT"
+          # Keep the build failure as data until evidence has been uploaded.
+          # Do not treat a failed build as a successful reference.
+          set +e
+          RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+          result=("${PIPESTATUS[@]}")
+          set -e
+          printf 'build_exit=%s\ntee_exit=%s\n' "${result[0]}" "${result[1]}" | tee "$ROOT/report/build-exit.txt"
+          grep -inE 'fatal error:|error:|No rule to make|No such file|not found|Error [0-9]+|Killed|No space left' "$ROOT/report/stock-build.log" | tail -n 100 > "$ROOT/report/failure-extract.txt" || true
+          tail -n 100 "$ROOT/report/stock-build.log" > "$ROOT/report/build-tail.txt"
+          {
+            echo '### CRAU175 R5 compilation result'
+            echo 'Compiler/driver exit:' "${result[0]}"
+            echo 'Log capture exit:' "${result[1]}"
+            echo 'Last diagnostic lines:'
+            echo '~~~text'
+            tail -n 30 "$ROOT/report/failure-extract.txt"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Final gate runs after evidence upload.
+      - name: Collect stock ABI artifacts (not installation files)
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          if [ -d src ]; then
+            find src -type f \( -name 'ipam.ko' -o -name 'gsim.ko' -o -name 'Module.symvers' -o -name 'modules.order' \) | tee report/abi-files.txt
+            while IFS= read -r f; do
+              case "$f" in
+                */ipam.ko|*/gsim.ko)
+                  sha256sum "$f" | tee -a report/module-hashes.txt
+                  modinfo "$f" >> report/module-info.txt || true
+                  readelf -h -S "$f" >> report/module-elf.txt || true
+                  ;;
+              esac
+            done < report/abi-files.txt
+          fi
+          df -h . > report/disk-final.txt
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraFrost-IPA-R1-build-evidence
+          path: report/
+          if-no-files-found: error
+      - name: Candidate structural gate (NOT runtime authorization)
+        if: always()
+        run: |
+          set -euo pipefail
+          test -f report/build-exit.txt
+          grep -qx 'build_exit=0' report/build-exit.txt
+          grep -qx 'tee_exit=0' report/build-exit.txt
+          mkdir -p candidate
+          found=0
+          while IFS= read -r f; do
+            [ "$(modinfo -F name "$f" 2>/dev/null || true)" = ipam ] || continue
+            [ "$(modinfo -F vermagic "$f")" = '5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64' ] || continue
+            modinfo -p "$f" | grep -q '^uf_defer_ms:' || continue
+            modprobe --show-modversions "$f" | grep -Eq '^0x7c24b32d[[:space:]]+module_layout$' || continue
+            readelf -h "$f" | grep -q 'AArch64' || continue
+            if [ "$found" = 0 ]; then cp "$f" candidate/ipam.ko; found=1
+            else cmp "$f" candidate/ipam.ko || { echo 'BLOCKED: ambiguous candidate modules'; exit 1; }; fi
+          done < <(find src/out -type f -name ipam.ko)
+          [ "$found" = 1 ]
+          modinfo candidate/ipam.ko > candidate/modinfo.txt
+          modprobe --show-modversions candidate/ipam.ko > candidate/imports.txt
+          readelf -sW candidate/ipam.ko > candidate/symbols.txt
+          sha256sum candidate/ipam.ko > candidate/SHA256SUMS
+          cp report/ipa_pm.patch candidate/
+          echo 'OFFLINE CANDIDATE ONLY. No installation, no live driver replacement. Full ABI comparison with device-original ipam.ko required.' > candidate/NOT_FOR_INSTALLATION.txt
+      - name: Upload candidate for offline comparison only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraFrost-IPA-R1-NOT-FOR-INSTALLATION
+          path: candidate/
+          if-no-files-found: error
