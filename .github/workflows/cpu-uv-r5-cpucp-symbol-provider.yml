@@ -49,7 +49,7 @@ jobs:
                   for i,l in enumerate(lines):
                       if re.search(r"config (QCOM_CPR|.*CPR.*|.*CPUFREQ.*HW.*|ARM_SCMI_CPUFREQ|ARM_SCMI_PROTOCOL)",l,re.I):
                           print(f"\n=== {p}:{i+1} ===",file=out)
-                          print("\n".join(f"{j+1}: {lines[j]}" for j in range(i,min(len(lines),i+12)),file=out)
+                          print("\\n".join(f"{j+1}: {lines[j]}" for j in range(i,min(len(lines),i+12))), file=out)
           archive=pathlib.Path("S22_U10_Undervolt_20261124_110744.tar.gz")
           with tarfile.open(archive) as t:
               m=next((m for m in t.getmembers() if m.name.endswith("config.gz")),None)
