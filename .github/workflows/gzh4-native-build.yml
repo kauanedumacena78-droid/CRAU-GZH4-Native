@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -97,6 +97,7 @@ jobs:
           echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
           df -h .
       - name: Attempt stock Samsung native build
+        timeout-minutes: 95
         run: |
           set -euo pipefail
           ROOT="$PWD"
@@ -113,7 +114,25 @@ jobs:
           export SOURCE_DATE_EPOCH=$(date -u -d '2026-08-18 11:50:47 UTC' +%s)
           export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
           mkdir -p "$ANDROID_PRODUCT_OUT"
+          # Keep the build failure as data until evidence has been uploaded.
+          # Do not treat a failed build as a successful reference.
+          set +e
           RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+          result=("${PIPESTATUS[@]}")
+          set -e
+          printf 'build_exit=%s\ntee_exit=%s\n' "${result[0]}" "${result[1]}" | tee "$ROOT/report/build-exit.txt"
+          grep -inE 'fatal error:|error:|No rule to make|No such file|not found|Error [0-9]+|Killed|No space left' "$ROOT/report/stock-build.log" | tail -n 100 > "$ROOT/report/failure-extract.txt" || true
+          tail -n 100 "$ROOT/report/stock-build.log" > "$ROOT/report/build-tail.txt"
+          {
+            echo '### CRAU175 R3 compilation result'
+            echo 'Compiler/driver exit:' "${result[0]}"
+            echo 'Log capture exit:' "${result[1]}"
+            echo 'Last diagnostic lines:'
+            echo '~~~text'
+            tail -n 30 "$ROOT/report/failure-extract.txt"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Final gate runs after evidence upload.
       - name: Collect stock ABI artifacts (not installation files)
         if: always()
         run: |
@@ -139,3 +158,21 @@ jobs:
           name: CRAU175-stock-build-evidence
           path: report/
           if-no-files-found: error
+      - name: Enforce stock reference build and module ABI gate
+        if: always()
+        run: |
+          set -euo pipefail
+          test -f report/build-exit.txt || { echo '::error::Build exit status missing'; exit 1; }
+          grep -qx 'build_exit=0' report/build-exit.txt || { echo '::error::Stock build failed; see uploaded evidence'; exit 1; }
+          grep -qx 'tee_exit=0' report/build-exit.txt || { echo '::error::Build log capture failed'; exit 1; }
+          test -d src/out
+          for m in ipam gsim; do
+            found=0
+            while IFS= read -r f; do
+              if [ "$(modinfo -F name "$f" 2>/dev/null || true)" = "$m" ] && modprobe --show-modversions "$f" 2>/dev/null | grep -Eq '[[:space:]]module_layout; then
+                found=1
+              fi
+            done < <(find src/out -type f -name "$m.ko")
+            [ "$found" = 1 ] || { echo "::error::No valid modversioned stock $m.ko"; exit 1; }
+          done
+          echo 'STOCK_REFERENCE_GATE_PASS: rebuilt modules present; device-original compatibility not yet established'
