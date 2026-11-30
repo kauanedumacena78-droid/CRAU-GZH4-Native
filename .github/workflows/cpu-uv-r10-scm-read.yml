@@ -1,4 +1,4 @@
-name: CRAU R10B - actual vendor SCM read import
+name: CRAU R10C - corrected vendor SCM read import
 on:
   push:
     branches: [cpu-uv-r1-offline-review]
@@ -186,7 +186,7 @@ jobs:
           modinfo module/crau_scm_read.ko | tee report/modinfo.txt
           test "$(modinfo -F vermagic module/crau_scm_read.ko)" = "$REL SMP preempt mod_unload modversions aarch64"
           modprobe --show-modversions module/crau_scm_read.ko | tee report/imports.txt
-          grep -Eq '^0x4e2e74c1[[:space:]]+qcom_scm_io_readl
+          grep -Eq '^0x4e2e74c1[[:space:]]+qcom_scm_io_readl$' report/imports.txt
           if grep -Eq '[[:space:]](bcmp|qcom_scm_io_writel|__log_write_mmio|__log_post_write_mmio|__tracepoint_rwmmio_write|__tracepoint_rwmmio_post_write)$' report/imports.txt; then
             echo 'Unexpected compiler or MMIO write dependency'; exit 1
           fi
@@ -232,65 +232,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU-R10B-SCM-read-evidence
+          name: CRAU-R10C-SCM-read-evidence
           path: report/
       - name: Upload candidate for offline review only
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU-R10B-SCM-read-offline-candidate
-          path: module/crau_scm_read.ko
- report/imports.txt
-          if grep -Eq '[[:space:]](bcmp|qcom_scm_io_writel|__log_write_mmio|__log_post_write_mmio|__tracepoint_rwmmio_write|__tracepoint_rwmmio_post_write)$' report/imports.txt; then
-            echo 'Unexpected compiler or MMIO write dependency'; exit 1
-          fi
-          for f in original/*.ko; do modinfo -F vermagic "$f"; done | sort -u | tee report/stock-vermagic.txt
-          printf '%s\n' "$REL" > report/confirmed-device-uname.txt
-          sha256sum module/crau_scm_read.ko | tee report/module-sha256.txt
-      - name: Verify every import against original modules
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' | tee report/abi-gate.txt
-          import pathlib, subprocess, collections
-          def versions(p):
-              s=subprocess.check_output(["modprobe","--show-modversions",str(p)],text=True)
-              return {n:int(c,16) for c,n in (l.split()[:2] for l in s.splitlines() if l.strip())}
-          stock=collections.defaultdict(set)
-          for p in pathlib.Path("original").glob("*.ko"):
-              for n,c in versions(p).items(): stock[n].add(c)
-          # Stock camera.ko CRC independently extracted from user archive.
-          supplemental={"qcom_scm_io_readl":0x4e2e74c1}
-          import json
-          pathlib.Path("report/supplemental-local-abi-evidence.json").write_text(json.dumps({
-              "archive_sha256":"afe65f6e0dfe1768066b925cddcd06d1766a551a7a6263d65a9d8426769013ad",
-              "camera_ko_sha256":"8a886f2d96226aa206aabf0f7bf492adb7c5ac5a6ae0be175a6b37c1e610ebc1",
-              "method":"local modprobe --show-modversions; CI does not have supplemental bytes",
-              "supplemental_crcs":{n:hex(v) for n,v in supplemental.items()}
-          },indent=2))
-          required=versions(pathlib.Path("module/crau_scm_read.ko"))
-          assert required.get("module_layout")==0x7c24b32d
-          assert set(supplemental)<=set(required)
-          failed=False
-          for n,c in sorted(required.items()):
-              refs=set(stock[n])
-              if n in supplemental:
-                  refs.add(supplemental[n])
-              ok=refs=={c}
-              provenance="LOCAL_STOCK_ELF" if n in supplemental else "CI_STOCK_ELF"
-              print(("MATCH" if ok else "NOT_CORROBORATED"),n,hex(c),provenance)
-              failed |= not ok
-          if failed: raise SystemExit("ABI evidence incomplete; no deployment")
-          print("STATIC_ABI_MATCH_ONLY; ELECTRICAL_VALIDATION_NOT_PERFORMED")
-          PY
-      - name: Upload build evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: CRAU-R10B-SCM-read-evidence
-          path: report/
-      - name: Upload candidate for offline review only
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: CRAU-R10B-SCM-read-offline-candidate
+          name: CRAU-R10C-SCM-read-offline-candidate
           path: module/crau_scm_read.ko
