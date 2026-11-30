@@ -169,7 +169,7 @@ jobs:
           for m in ipam gsim; do
             found=0
             while IFS= read -r f; do
-              if [ "$(modinfo -F name "$f" 2>/dev/null || true)" = "$m" ] && modprobe --show-modversions "$f" 2>/dev/null | grep -Eq '[[:space:]]module_layout; then
+              if [ "$(modinfo -F name "$f" 2>/dev/null || true)" = "$m" ] && modprobe --show-modversions "$f" 2>/dev/null | grep -Eq '[[:space:]]module_layout$'; then
                 found=1
               fi
             done < <(find src/out -type f -name "$m.ko")
