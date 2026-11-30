@@ -1,0 +1,116 @@
+name: CRAU175 - GZH4 stock native build
+on:
+  push:
+    paths:
+      - '.github/workflows/gzh4-native-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Restore exact official kernel tree
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          mkdir -p src report
+          unzip -p SM-S908E_16_Opensource.zip README_Kernel.txt | tee report/README_Kernel.txt
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.txt | tee report/README_GZH4.txt
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          rm SM-S908E_16_Opensource.zip SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          test -f src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+          test -f src/kernel_platform/build/android/prepare_vendor.sh
+          df -h .
+          du -sh src
+          echo 'GZH4_TREE_RESTORED'
+      - name: Extract precise WAN setup and build dependencies
+        run: |
+          set -euo pipefail
+          D=src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3
+          grep -n -A 100 -B 8 'static int ipa_gsi_setup_event_ring(' "$D/ipa_dp.c" | tee report/gsi-ring-context.txt
+          grep -n -A 7 -B 7 -E 'int_modt[[:space:]]*=|int_modc[[:space:]]*=' "$D/ipa_dp.c" "$D/rmnet_ipa.c" | tee report/gsi-mod-context.txt
+          grep -n -E 'EXT_MODULES|CLANG_PREBUILT_BIN|HERMETIC_TOOLCHAIN|BUILDTOOLS_PREBUILT_BIN|DEFCONFIG' src/kernel_platform/msm-kernel/build.config* > report/build-config-matches.txt || true
+          cat report/build-config-matches.txt
+          find src/kernel_platform -maxdepth 5 -type d \( -name 'prebuilts*' -o -name 'clang-r416183b' -o -name 'build-tools' \) | tee report/prebuilts.txt
+      - name: Install Linux build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio rsync lz4 kmod python-is-python3
+      - name: Acquire exact Google Clang revision
+        run: |
+          set -euo pipefail
+          DEST="$PWD/src/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b"
+          if [ ! -x "$DEST/bin/clang" ]; then
+            mkdir -p "$DEST"
+            BASE=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            REV=3f17560d9bd078537f29294c2bcf80b591821a09
+            if curl --fail --location --retry 2 --max-time 600 "$BASE/+archive/$REV/clang-r416183b.tar.gz" -o "$RUNNER_TEMP/clang-r416183b.tar.gz" && tar -tzf "$RUNNER_TEMP/clang-r416183b.tar.gz" >/dev/null; then
+              tar -xzf "$RUNNER_TEMP/clang-r416183b.tar.gz" -C "$DEST"
+              rm "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            else
+              git init "$RUNNER_TEMP/aosp-clang"
+              git -C "$RUNNER_TEMP/aosp-clang" remote add origin "$BASE"
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout init --cone
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout set clang-r416183b
+              git -C "$RUNNER_TEMP/aosp-clang" fetch --depth=1 --filter=blob:none origin "$REV"
+              git -C "$RUNNER_TEMP/aosp-clang" checkout --detach FETCH_HEAD
+              test "$(git -C "$RUNNER_TEMP/aosp-clang" rev-parse HEAD)" = "$REV"
+              cp -a "$RUNNER_TEMP/aosp-clang/clang-r416183b/." "$DEST/"
+              rm -rf "$RUNNER_TEMP/aosp-clang" "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            fi
+          fi
+          "$DEST/bin/clang" --version | tee report/clang-version.txt
+          grep -q 'clang version 12\.0\.5' report/clang-version.txt
+          grep -q 'r416183b' report/clang-version.txt
+          df -h .
+      - name: Attempt stock Samsung native build
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          cd src
+          export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
+          export CHIPSET_NAME=waipio TARGET_PRODUCT=gki TARGET_BOARD_PLATFORM=gki
+          export ANDROID_BUILD_TOP="$PWD"
+          export ANDROID_PRODUCT_OUT="$PWD/out/target/product/b0q"
+          export OUT_DIR="$PWD/out/msm-waipio-waipio-gki"
+          export KBUILD_EXTRA_SYMBOLS="$PWD/out/vendor/qcom/opensource/mmrm-driver/Module.symvers"
+          export MODNAME=audio_dlkm
+          export KBUILD_EXT_MODULES="../vendor/qcom/opensource/datarmnet-ext/wlan ../vendor/qcom/opensource/datarmnet/core ../vendor/qcom/opensource/mmrm-driver ../vendor/qcom/opensource/audio-kernel ../vendor/qcom/opensource/camera-kernel ../vendor/qcom/opensource/display-drivers/msm"
+          export HERMETIC_TOOLCHAIN=0
+          export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          mkdir -p "$ANDROID_PRODUCT_OUT"
+          RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+      - name: Collect stock ABI artifacts (not installation files)
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          if [ -d src ]; then
+            find src -type f \( -name 'ipam.ko' -o -name 'gsim.ko' -o -name 'Module.symvers' -o -name 'modules.order' \) | tee report/abi-files.txt
+            while IFS= read -r f; do
+              case "$f" in
+                */ipam.ko|*/gsim.ko)
+                  sha256sum "$f" | tee -a report/module-hashes.txt
+                  modinfo "$f" >> report/module-info.txt || true
+                  readelf -h -S "$f" >> report/module-elf.txt || true
+                  ;;
+              esac
+            done < report/abi-files.txt
+          fi
+          df -h . > report/disk-final.txt
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU175-stock-build-evidence
+          path: report/
+          if-no-files-found: error
