@@ -1,0 +1,244 @@
+name: CRAU177 - Native candidate build and ABI gate
+on:
+  workflow_run:
+    workflows: ["CRAU175 - GZH4 stock native build"]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  candidate:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Reclaim runner-only unused SDK disk space
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk
+          df -h .
+      - name: Restore exact official kernel tree
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          mkdir -p src report
+          unzip -p SM-S908E_16_Opensource.zip README_Kernel.txt | tee report/README_Kernel.txt
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.txt | tee report/README_GZH4.txt
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          rm SM-S908E_16_Opensource.zip SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          test -f src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+          test -f src/kernel_platform/build/android/prepare_vendor.sh
+          df -h .
+          du -sh src
+          echo 'GZH4_TREE_RESTORED'
+      - name: Extract precise WAN setup and build dependencies
+        run: |
+          set -euo pipefail
+          D=src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3
+          grep -n -A 100 -B 8 'static int ipa_gsi_setup_event_ring(' "$D/ipa_dp.c" | tee report/gsi-ring-context.txt
+          grep -n -A 7 -B 7 -E 'int_modt[[:space:]]*=|int_modc[[:space:]]*=' "$D/ipa_dp.c" "$D/rmnet_ipa.c" | tee report/gsi-mod-context.txt
+          grep -n -E 'EXT_MODULES|CLANG_PREBUILT_BIN|HERMETIC_TOOLCHAIN|BUILDTOOLS_PREBUILT_BIN|DEFCONFIG' src/kernel_platform/msm-kernel/build.config* > report/build-config-matches.txt || true
+          cat report/build-config-matches.txt
+          find src/kernel_platform -maxdepth 5 -type d \( -name 'prebuilts*' -o -name 'clang-r416183b' -o -name 'build-tools' \) | tee report/prebuilts.txt
+      - name: Install Linux build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves device-tree-compiler cpio rsync lz4 kmod python-is-python3
+      - name: Acquire exact Google Clang revision
+        run: |
+          set -euo pipefail
+          DEST="$PWD/src/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b"
+          if [ ! -x "$DEST/bin/clang" ]; then
+            mkdir -p "$DEST"
+            BASE=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            REV=3f17560d9bd078537f29294c2bcf80b591821a09
+            if curl --fail --location --retry 2 --max-time 600 "$BASE/+archive/$REV/clang-r416183b.tar.gz" -o "$RUNNER_TEMP/clang-r416183b.tar.gz" && tar -tzf "$RUNNER_TEMP/clang-r416183b.tar.gz" >/dev/null; then
+              tar -xzf "$RUNNER_TEMP/clang-r416183b.tar.gz" -C "$DEST"
+              rm "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            else
+              git init "$RUNNER_TEMP/aosp-clang"
+              git -C "$RUNNER_TEMP/aosp-clang" remote add origin "$BASE"
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout init --cone
+              git -C "$RUNNER_TEMP/aosp-clang" sparse-checkout set clang-r416183b
+              git -C "$RUNNER_TEMP/aosp-clang" fetch --depth=1 --filter=blob:none origin "$REV"
+              git -C "$RUNNER_TEMP/aosp-clang" checkout --detach FETCH_HEAD
+              test "$(git -C "$RUNNER_TEMP/aosp-clang" rev-parse HEAD)" = "$REV"
+              cp -a "$RUNNER_TEMP/aosp-clang/clang-r416183b/." "$DEST/"
+              rm -rf "$RUNNER_TEMP/aosp-clang" "$RUNNER_TEMP/clang-r416183b.tar.gz"
+            fi
+          fi
+          "$DEST/bin/clang" --version | tee report/clang-version.txt
+          grep -q 'clang version 12\.0\.5' report/clang-version.txt
+          grep -q 'r416183b' report/clang-version.txt
+          df -h .
+      - name: Supply missing Samsung host build tools
+        run: |
+          set -euo pipefail
+          W="$PWD/src/kernel_platform/build/build-tools/path/linux-x86"
+          test -d "$W"
+          # Source archive supplies wrappers but not the vendor prebuilt host executables.
+          # Replace only these runner-local wrappers with installed host tools.
+          for tool in bison flex m4; do
+            test -x "/usr/bin/$tool"
+            if [ -e "$W/$tool" ] || [ -L "$W/$tool" ]; then
+              ls -l "$W/$tool"
+              rm "$W/$tool"
+            fi
+            ln -s "/usr/bin/$tool" "$W/$tool"
+            "$W/$tool" --version | sed -n '1p'
+          done
+          echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
+          df -h .
+      - name: Build stock reference
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          cd src
+          export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
+          export CHIPSET_NAME=waipio TARGET_PRODUCT=gki TARGET_BOARD_PLATFORM=gki
+          export ANDROID_BUILD_TOP="$PWD"
+          export ANDROID_PRODUCT_OUT="$PWD/out/target/product/b0q"
+          export OUT_DIR="$PWD/out/msm-waipio-waipio-gki"
+          export KBUILD_EXTRA_SYMBOLS="$PWD/out/vendor/qcom/opensource/mmrm-driver/Module.symvers"
+          export MODNAME=audio_dlkm
+          export KBUILD_EXT_MODULES="../vendor/qcom/opensource/datarmnet-ext/wlan ../vendor/qcom/opensource/datarmnet/core ../vendor/qcom/opensource/mmrm-driver ../vendor/qcom/opensource/audio-kernel ../vendor/qcom/opensource/camera-kernel ../vendor/qcom/opensource/display-drivers/msm"
+          export HERMETIC_TOOLCHAIN=0
+          export SOURCE_DATE_EPOCH=$(date -u -d '2026-08-18 11:50:47 UTC' +%s)
+          export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          mkdir -p "$ANDROID_PRODUCT_OUT"
+          RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+      - name: Capture stock module ABI
+        run: |
+          set -euo pipefail
+          python3 - stock <<'PY'
+          import pathlib, subprocess, json, re
+          root=pathlib.Path("src/out")
+          target=pathlib.Path("report")/(__import__("sys").argv[1])
+          target.mkdir(parents=True,exist_ok=True)
+          def run(*a): return subprocess.check_output(a,text=True).strip()
+          for name in ("ipam","gsim"):
+              mods=sorted(root.rglob(name+".ko"))
+              assert mods, "Missing built module: "+name
+              variants={}
+              for m in mods:
+                  v=run("modprobe","--show-modversions",str(m))
+                  if not v: continue
+                  meta={k:run("modinfo","-F",k,str(m)) for k in ("name","vermagic","depends")}
+                  assert meta["name"]==name
+                  imports=dict((sym,crc.lower()) for crc,sym in (x.split() for x in v.splitlines()))
+                  assert "module_layout" in imports
+                  sig=json.dumps({"metadata":meta,"imports":imports},sort_keys=True)
+                  variants.setdefault(sig,[]).append(str(m))
+              assert len(variants)==1, "Missing or inconsistent module ABI variants: "+name
+              sig,paths=next(iter(variants.items()))
+              (target/(name+".json")).write_text(sig+"\n")
+              (target/(name+"-paths.txt")).write_text("\n".join(paths)+"\n")
+              exports=set()
+              for p in root.rglob("Module.symvers"):
+                  for line in p.read_text(errors="replace").splitlines():
+                      a=line.split()
+                      if len(a)>=4 and pathlib.PurePosixPath(a[2]).name==name:
+                          exports.add((a[0].lower(),a[1],a[3],a[4] if len(a)>4 else ""))
+              assert exports, "No module export CRC evidence: "+name
+              assert len({x[1] for x in exports})==len(exports), "Conflicting export CRCs: "+name
+              (target/(name+"-exports.json")).write_text(json.dumps(sorted(exports),indent=2)+"\n")
+              print(name, "imports",len(json.loads(sig)["imports"]),"exports",len(exports),"paths",len(paths))
+          PY
+      - name: Apply exact validated source candidate
+        run: |
+          set -euo pipefail
+          mkdir -p candidate
+          gh run download 46339953995 -n CRAU176-native-candidate -D candidate
+          D=src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3
+          echo "5600487b8d80172c649913bcd8fcaa44665f36146c6ca6a1dede5b350b441cd1  $D/ipa_pm.c" | sha256sum -c -
+          echo "30d1cfa07eb76bef7d0c497190d968761d757a4c42e69c4ab56bf75a17e7f529  $D/ipa_dp.c" | sha256sum -c -
+          PATCH="$PWD/candidate/CRAU176-combined.patch"
+          (cd src; git apply --check "$PATCH"; git apply "$PATCH"; git apply --reverse --check "$PATCH")
+          # Enable both flags only in this isolated candidate source tree.
+          sed -i '1i#define CRAU_IPA_APPS_EXPERIMENT 1' "$D/ipa_pm.c"
+          sed -i '1i#define CRAU_GSI_WAN_EXPERIMENT 1' "$D/ipa_dp.c"
+          cp "$PATCH" report/
+      - name: Build experimental candidate
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          cd src
+          export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
+          export CHIPSET_NAME=waipio TARGET_PRODUCT=gki TARGET_BOARD_PLATFORM=gki
+          export ANDROID_BUILD_TOP="$PWD"
+          export ANDROID_PRODUCT_OUT="$PWD/out/target/product/b0q"
+          export OUT_DIR="$PWD/out/msm-waipio-waipio-gki"
+          export KBUILD_EXTRA_SYMBOLS="$PWD/out/vendor/qcom/opensource/mmrm-driver/Module.symvers"
+          export MODNAME=audio_dlkm
+          export KBUILD_EXT_MODULES="../vendor/qcom/opensource/datarmnet-ext/wlan ../vendor/qcom/opensource/datarmnet/core ../vendor/qcom/opensource/mmrm-driver ../vendor/qcom/opensource/audio-kernel ../vendor/qcom/opensource/camera-kernel ../vendor/qcom/opensource/display-drivers/msm"
+          export HERMETIC_TOOLCHAIN=0
+          export SOURCE_DATE_EPOCH=$(date -u -d '2026-08-18 11:50:47 UTC' +%s)
+          export PATH="$PWD/kernel_platform/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:$PATH"
+          mkdir -p "$ANDROID_PRODUCT_OUT"
+          RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/candidate-build.log"
+      - name: Capture candidate module ABI
+        run: |
+          set -euo pipefail
+          python3 - candidate <<'PY'
+          import pathlib, subprocess, json, re
+          root=pathlib.Path("src/out")
+          target=pathlib.Path("report")/(__import__("sys").argv[1])
+          target.mkdir(parents=True,exist_ok=True)
+          def run(*a): return subprocess.check_output(a,text=True).strip()
+          for name in ("ipam","gsim"):
+              mods=sorted(root.rglob(name+".ko"))
+              assert mods, "Missing built module: "+name
+              variants={}
+              for m in mods:
+                  v=run("modprobe","--show-modversions",str(m))
+                  if not v: continue
+                  meta={k:run("modinfo","-F",k,str(m)) for k in ("name","vermagic","depends")}
+                  assert meta["name"]==name
+                  imports=dict((sym,crc.lower()) for crc,sym in (x.split() for x in v.splitlines()))
+                  assert "module_layout" in imports
+                  sig=json.dumps({"metadata":meta,"imports":imports},sort_keys=True)
+                  variants.setdefault(sig,[]).append(str(m))
+              assert len(variants)==1, "Missing or inconsistent module ABI variants: "+name
+              sig,paths=next(iter(variants.items()))
+              (target/(name+".json")).write_text(sig+"\n")
+              (target/(name+"-paths.txt")).write_text("\n".join(paths)+"\n")
+              exports=set()
+              for p in root.rglob("Module.symvers"):
+                  for line in p.read_text(errors="replace").splitlines():
+                      a=line.split()
+                      if len(a)>=4 and pathlib.PurePosixPath(a[2]).name==name:
+                          exports.add((a[0].lower(),a[1],a[3],a[4] if len(a)>4 else ""))
+              assert exports, "No module export CRC evidence: "+name
+              assert len({x[1] for x in exports})==len(exports), "Conflicting export CRCs: "+name
+              (target/(name+"-exports.json")).write_text(json.dumps(sorted(exports),indent=2)+"\n")
+              print(name, "imports",len(json.loads(sig)["imports"]),"exports",len(exports),"paths",len(paths))
+          PY
+      - name: Compare stock and candidate ABI before exporting offline samples
+        run: |
+          set -euo pipefail
+          for name in ipam gsim; do
+            cmp "report/stock/$name.json" "report/candidate/$name.json"
+            cmp "report/stock/$name-exports.json" "report/candidate/$name-exports.json"
+          done
+          mkdir -p report/UNVALIDATED_OFFLINE_ONLY
+          for name in ipam gsim; do
+            f=$(head -n1 "report/candidate/$name-paths.txt")
+            cp "$f" "report/UNVALIDATED_OFFLINE_ONLY/$name.ko"
+          done
+          sha256sum report/UNVALIDATED_OFFLINE_ONLY/*.ko > report/candidate-sha256.txt
+          echo 'PASS: rebuilt baseline vs candidate imported CRCs, exports, and module metadata only. Original device binaries not yet compared. NOT INSTALLABLE.' | tee report/ABI_GATE.txt
+      - name: Upload experimental build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU177-native-offline-evidence
+          path: report/
+          if-no-files-found: warn
