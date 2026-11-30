@@ -1,0 +1,68 @@
+name: CRAU173 - Samsung GZH4 native source inspection
+on:
+  push:
+    paths:
+      - '.github/workflows/gzh4-native-inspect.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download exact Samsung archives
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          df -h .
+      - name: Inspect exact sources without executing vendor scripts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, re
+          def emit(label, data, full=False):
+              s=data.decode('utf-8','replace').splitlines()
+              print('===', label, '===')
+              if full:
+                  for i,l in enumerate(s[:180],1): print(f'{i}: {l}')
+                  return
+              indices=set()
+              rx=re.compile(r'IPA_PM_DEFERRED_TIMEOUT|ipa_pm_deferred_deactivate|delayed_deferred_deactivate_work_func|ipa_gsi_setup_event_ring|gsi_set_evt_ring_cfg|int_modt|int_modc|CLANG_VERSION|CLANG_PREBUILT_BIN|r416183|BUILD_TARGET|CHIPSET_NAME|CONFIG_MODVERSIONS|GSI_EVT_RING|IPA_CLIENT_APPS_WAN',re.I)
+              hits=[i for i,l in enumerate(s) if rx.search(l)]
+              for i in hits[:45]: indices.update(range(max(0,i-5), min(len(s),i+9)))
+              for i in sorted(indices)[:350]: print(f'{i+1}: {s[i]}')
+          wanted={'ipa_pm.c','ipa_gsi.c','gsi.c','gsi.h','gsi_i.h','ipa.c','ipa_utils.c','ipa_client.c','ipa_wwan.c','ipa_pm.h','prepare_vendor.sh'}
+          for name in ['SM-S908E_16_Opensource.zip','SM-S908E_16_Opensource_S908EXXSEGZH4.zip']:
+              with zipfile.ZipFile(name) as z:
+                  bad=z.testzip()
+                  if bad: raise SystemExit('ZIP CRC failure '+bad)
+                  print('ZIP CRC PASS',name)
+                  for info in z.infolist():
+                      print('ZIP MEMBER',info.filename,info.file_size)
+                      bn=pathlib.PurePosixPath(info.filename).name
+                      if bn.lower().startswith('readme') and info.file_size<100000: emit(info.filename,z.read(info),True)
+                      if bn.endswith(('.tar.gz','.tgz','.tar')) and ('kernel' in bn.lower() or 'platform' in bn.lower()):
+                          with z.open(info) as raw, tarfile.open(fileobj=raw,mode='r|*') as t:
+                              count=0
+                              selected=0
+                              for m in t:
+                                  count+=1
+                                  p=pathlib.PurePosixPath(m.name)
+                                  if 'GZH4' in name: print('DELTA MEMBER',m.name,m.size)
+                                  if not m.isfile(): continue
+                                  if p.name in wanted or (p.name.startswith('build.config') and any(x in m.name for x in ('waipio','gki','common','taro','b0q'))):
+                                      if selected>=70: continue
+                                      if m.size>3000000: continue
+                                      f=t.extractfile(m)
+                                      if f:
+                                          selected+=1
+                                          emit(name+' / '+m.name,f.read(),p.name=='prepare_vendor.sh')
+                              print('TAR MEMBERS',bn,count,'SELECTED',selected)
+          print('INSPECTION_COMPLETE (not a compiled module)')
+          PY
