@@ -1,0 +1,139 @@
+name: CRAU CPU UV R1 - isolated offline review and build
+on:
+  push:
+    branches: [cpu-uv-r1-offline-review]
+    paths: ['.github/workflows/cpu-uv-r1-offline-review.yml']
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_RELEASE: gzh4-source
+    steps:
+      - name: Verify uploaded inputs and print original C for private review
+        run: |
+          set -euo pipefail
+          mkdir -p inputs report
+          gh release download "$INPUT_RELEASE" -p CRAU_CPU_UV_R1_source.zip -p 'S22_U10_Undervolt*.tar.gz' -D inputs
+          cd inputs
+          echo '931f735a326ca88ff9e34c55bbc71668f57df0351976371c465d502eb8b5f0f4  CRAU_CPU_UV_R1_source.zip' | sha256sum -c -
+          echo '89c74d0c836e5ce310e026976ff49bc835ec3c65c23d2e16dfdfa16ded19da1b  S22_U10_Undervolt_20261124_110744.tar.gz' | sha256sum -c -
+          python3 - <<'PY'
+          import pathlib, zipfile
+          with zipfile.ZipFile("CRAU_CPU_UV_R1_source.zip") as z:
+              entries=[n for n in z.namelist() if pathlib.PurePosixPath(n).name=="crau_cpu_uv.c"]
+              assert len(entries)==1
+              data=z.read(entries[0])
+              pathlib.Path("../report/crau_cpu_uv.c").write_bytes(data)
+              for i,line in enumerate(data.decode("utf-8").splitlines(),1):
+                  print(f"{i:04d}: {line}")
+          PY
+      - name: Restore exact sources and original config
+        run: |
+          set -euo pipefail
+          mkdir -p src inputs report module original
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          test -f src/kernel_platform/common/Makefile
+          sha256sum inputs/* | tee report/input-sha256.txt
+          python3 - <<'PY'
+          import gzip, pathlib, tarfile, zipfile
+          archives=list(pathlib.Path("inputs").glob("S22_U10_Undervolt*.tar.gz"))
+          assert len(archives)==1
+          with tarfile.open(archives[0]) as t:
+              cfg=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="config.gz"]
+              data={gzip.decompress(t.extractfile(m).read()) for m in cfg}
+              assert len(data)==1, "original config missing or ambiguous"
+              pathlib.Path("inputs/device.config").write_bytes(data.pop())
+              for i,m in enumerate(t.getmembers()):
+                  if m.isfile() and m.name.endswith(".ko"):
+                      pathlib.Path("original",str(i)+".ko").write_bytes(t.extractfile(m).read())
+          assert list(pathlib.Path("original").glob("*.ko"))
+          with zipfile.ZipFile("inputs/CRAU_CPU_UV_R1_source.zip") as z:
+              entries=[n for n in z.namelist() if pathlib.PurePosixPath(n).name=="crau_cpu_uv.c"]
+              assert len(entries)==1
+              pathlib.Path("module/crau_cpu_uv.c").write_bytes(z.read(entries[0]))
+          pathlib.Path("module/Makefile").write_text("obj-m := crau_cpu_uv.o\n")
+          PY
+          echo 'ab6d117b40035b4e32676cbb186f7a85f1e2341550cf127f3d0443e18804e7fd  inputs/device.config' | sha256sum -c -
+      - name: Acquire toolchain and GKI symbols
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi kmod
+          mkdir -p clang
+          curl -fL --retry 2 --max-time 600 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/3f17560d9bd078537f29294c2bcf80b591821a09/clang-r416183b.tar.gz' -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          clang/bin/clang --version | tee report/clang-version.txt
+          grep -q 'clang version 12\.0\.5' report/clang-version.txt
+          grep -q 'r416183b' report/clang-version.txt
+          curl -fL --retry 2 --max-time 120 'https://ci.android.com/builds/submitted/13436420/kernel_aarch64/latest/raw/vmlinux.symvers' -o inputs/gki.symvers
+          grep -Eq '^0x7c24b32d[[:space:]]+module_layout[[:space:]]' inputs/gki.symvers
+          sha256sum inputs/gki.symvers | tee report/gki-symvers-sha256.txt
+      - name: Compile only the external module
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          ROOT="$PWD"
+          K="$ROOT/src/kernel_platform/common"
+          O="$ROOT/out"
+          mkdir -p "$O"
+          cp inputs/device.config "$O/.config"
+          REL=5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4
+          KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION="-android12-9-gki-31998796-abS908EXXSEGZH4" BUILD_NUMBER=)
+          awk '{print $2}' inputs/gki.symvers | sort -u > inputs/abi_symbollist.raw
+          "$K/scripts/config" --file "$O/.config" --set-str UNUSED_KSYMS_WHITELIST "$ROOT/inputs/abi_symbollist.raw"
+          "${KMAKE[@]}" -j2 olddefconfig 2>&1 | tee report/configure.log
+          python3 "$K/scripts/diffconfig" inputs/device.config "$O/.config" | tee report/config-diff.txt
+          keys='^(# )?CONFIG_(ARM64|CC_IS_CLANG|MODULES|MODULE_UNLOAD|MODVERSIONS|CFI_CLANG|CFI_CLANG_SHADOW|CFI_PERMISSIVE|LTO|LTO_CLANG|LTO_CLANG_FULL|LTO_CLANG_THIN|KPROBES|KRETPROBES|TRIM_UNUSED_KSYMS|ARM64_PTR_AUTH|ARM64_BTI_KERNEL|SHADOW_CALL_STACK|MODULE_SIG|MODULE_SIG_FORCE|SECURITY_SELINUX)(=| is not set)'
+          diff -u <(grep -E "$keys" inputs/device.config | sort) <(grep -E "$keys" "$O/.config" | sort)
+          "${KMAKE[@]}" -j2 modules_prepare 2>&1 | tee report/prepare.log
+          grep -Fx "#define UTS_RELEASE \"$REL\"" "$O/include/generated/utsrelease.h"
+          cp inputs/gki.symvers "$O/Module.symvers"
+          "${KMAKE[@]}" -j2 M="$ROOT/module" modules 2>&1 | tee report/module-build.log
+          test -s module/crau_cpu_uv.ko
+          llvm-readelf -h -S module/crau_cpu_uv.ko | tee report/elf.txt
+          modinfo module/crau_cpu_uv.ko | tee report/modinfo.txt
+          test "$(modinfo -F vermagic module/crau_cpu_uv.ko)" = "$REL SMP preempt mod_unload modversions aarch64"
+          modprobe --show-modversions module/crau_cpu_uv.ko | tee report/imports.txt
+          sha256sum module/crau_cpu_uv.ko | tee report/module-sha256.txt
+      - name: Verify every import against original modules
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee report/abi-gate.txt
+          import pathlib, subprocess, collections
+          def versions(p):
+              s=subprocess.check_output(["modprobe","--show-modversions",str(p)],text=True)
+              return {n:int(c,16) for c,n in (l.split()[:2] for l in s.splitlines() if l.strip())}
+          stock=collections.defaultdict(set)
+          for p in pathlib.Path("original").glob("*.ko"):
+              for n,c in versions(p).items(): stock[n].add(c)
+          required=versions(pathlib.Path("module/crau_cpu_uv.ko"))
+          assert required.get("module_layout")==0x7c24b32d
+          failed=False
+          for n,c in sorted(required.items()):
+              ok=stock[n]=={c}
+              print(("MATCH" if ok else "NOT_CORROBORATED"),n,hex(c))
+              failed |= not ok
+          if failed: raise SystemExit("ABI evidence incomplete; no deployment")
+          print("STATIC_ABI_MATCH_ONLY; ELECTRICAL_VALIDATION_NOT_PERFORMED")
+          PY
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-CPU-UV-offline-build-evidence
+          path: report/
+      - name: Upload candidate for offline review only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU-CPU-UV-offline-candidate-NOT-FOR-INSTALLATION
+          path: module/crau_cpu_uv.ko
