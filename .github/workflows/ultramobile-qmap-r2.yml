@@ -1,0 +1,68 @@
+name: UltraMobile QMAP R2 - exact GZH4 backend extraction
+on:
+  push:
+    branches: [ultramobile-qmap-r2-source]
+    paths: ['.github/workflows/ultramobile-qmap-r2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download and verify official sources
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+      - name: Extract exact network sources without building kernel
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, hashlib, re
+          out=pathlib.Path("evidence")
+          files=["SM-S908E_16_Opensource.zip","SM-S908E_16_Opensource_S908EXXSEGZH4.zip"]
+          names={"rmnet_config.c","rmnet_config.h","rmnet_map_data.c","rmnet_map.h","rmnet_vnd.c","rmnet_private.h","rmnet_map_data.h","rmnet_handlers.c","rmnet_ipa.c","ipa_pm.c","ipa_pm.h","ipa_dp.c","ipa_i.h","if_link.h","rmnet.h","msm_rmnet.h"}
+          manifest=[]
+          anchors=[]
+          for archive in files:
+              with zipfile.ZipFile(archive) as z:
+                  inner=[n for n in z.namelist() if n.endswith("Kernel.tar.gz") or n.endswith("_kernel.tar.gz")]
+                  assert len(inner)==1,inner
+                  with z.open(inner[0]) as stream,tarfile.open(fileobj=stream,mode="r|gz") as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if not m.isfile() or p.name not in names or ".." in p.parts or m.size>8000000: continue
+                          if not any(k in m.name.lower() for k in ("rmnet","dataipa","include/uapi/linux/if_link.h","drivers/platform/msm/ipa")): continue
+                          b=t.extractfile(m).read()
+                          key=archive.replace(".zip","")+"/"+str(p).lstrip("/")
+                          dst=out/key
+                          dst.parent.mkdir(parents=True,exist_ok=True)
+                          dst.write_bytes(b)
+                          manifest.append(hashlib.sha256(b).hexdigest()+"  "+key)
+                          s=b.decode("utf-8",errors="replace").splitlines()
+                          for i,line in enumerate(s):
+                              if re.search(r"IFLA_RMNET_UL_AGG_PARAMS|rmnet_egress_agg_params|rmnet_map_update_ul_agg_config|RMNET_FLAGS_EGRESS_AGGREGATION|agg_features|IPA_PM_DEFERRED_TIMEOUT|int_modt\s*=|int_modc\s*=",line):
+                                  lo=max(i-4,0);hi=min(i+10,len(s))
+                                  anchors.append(key+":"+str(i+1)+"\n"+"\n".join(str(j+1)+": "+s[j] for j in range(lo,hi)))
+          (out/"SHA256SUMS").write_text("\n".join(manifest)+"\n")
+          (out/"ABI_ANCHORS.txt").write_text("\n\n".join(anchors)+"\n")
+          assert manifest,"no source extracted"
+          assert any("rmnet_config.c" in x for x in manifest),"missing rmnet driver"
+          print("\n".join(manifest))
+          print("ABI_ANCHORS",len(anchors))
+          print("OFFLINE SOURCE ONLY; no device writes; no runtime validation")
+          PY
+      - name: Upload source evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraMobile-QMAP-R2-GZH4-source-evidence
+          path: evidence/
+          if-no-files-found: error
