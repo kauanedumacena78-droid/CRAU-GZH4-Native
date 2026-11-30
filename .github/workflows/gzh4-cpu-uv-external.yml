@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       input_release:
-        description: Private release with original U10 and CPU UV R1 source
+        description: Existing private release containing the original U10 and CPU UV R1 source
         required: true
-        default: gzh4-cpu-uv-input
+        default: gzh4-source
 permissions:
   contents: read
 jobs:
