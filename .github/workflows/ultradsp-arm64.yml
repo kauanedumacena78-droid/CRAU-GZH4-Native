@@ -12,9 +12,11 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Host self-test with sanitizers
         shell: bash
         run: |
@@ -27,11 +29,35 @@ jobs:
         run: |
           set -euo pipefail
           NDK_VERSION=27.2.12479018
-          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
-          if [ ! -d "$NDK" ]; then
-            sdkmanager "ndk;$NDK_VERSION"
+          NDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/$NDK_VERSION"
+          compiler=toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
+          if [ ! -x "$NDK/$compiler" ]; then
+            work="$(mktemp -d "$RUNNER_TEMP/udsp-ndk.XXXXXX")"
+            trap 'rm -rf "$work"' EXIT
+            zip="$work/android-ndk-r27c-linux.zip"
+            curl --fail --show-error --silent --location --retry 3 --connect-timeout 20 --max-time 600 --proto '=https' --output "$zip" https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $zip" | sha1sum -c -
+            unzip -q "$zip" -d "$work"
+            NDK="$work/android-ndk-r27c"
           fi
-          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*27\.2\.12479018[[:space:]]*
+          "$CC" --version | tee out/toolchain.txt
+          "$CC" -std=c11 -O3 -Wall -Wextra -Werror -ffp-contract=off -fPIC -fvisibility=hidden -shared -Wl,-z,relro,-z,now,--no-undefined ultradsp-lab/peq96.c -o out/libudsp_peq96_lab.so
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -DUDSP_SELFTEST ultradsp-lab/peq96.c -lm -o out/udsp_peq96_selftest
+          readelf -h out/libudsp_peq96_lab.so | tee out/elf.txt
+          grep -q AArch64 out/elf.txt
+          readelf --dyn-syms -W out/libudsp_peq96_lab.so | grep -E 'udsp_lab_(reset|process)'
+          (cd out && sha256sum libudsp_peq96_lab.so udsp_peq96_selftest > SHA256SUMS)
+          echo "ARM64 cross-compilation only; no on-device test; not a live audio effect" > out/SCOPE.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ultradsp-arm64-lab
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+ "$NDK/source.properties"
+          CC="$NDK/$compiler"
+          test -x "$CC"
           "$CC" --version | tee out/toolchain.txt
           "$CC" -std=c11 -O3 -Wall -Wextra -Werror -ffp-contract=off -fPIC -fvisibility=hidden -shared -Wl,-z,relro,-z,now,--no-undefined ultradsp-lab/peq96.c -o out/libudsp_peq96_lab.so
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -DUDSP_SELFTEST ultradsp-lab/peq96.c -lm -o out/udsp_peq96_selftest
