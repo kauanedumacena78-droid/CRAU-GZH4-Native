@@ -1,0 +1,42 @@
+name: UltraMobile X65 userspace ARM64 validation
+on:
+  push:
+    branches: [ultramobile-x65-ultimate-runtime-validation]
+    paths: ['x65-validation/**', '.github/workflows/x65-runtime-validate.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install userspace test tools
+        run: |
+          sudo apt-get -o Acquire::Retries=2 -qq update
+          sudo apt-get -o Acquire::Retries=2 -qy install qemu-user lld
+      - name: Check and execute exact shipping ELF under QEMU
+        working-directory: x65-validation
+        run: |
+          set -eu
+          base64 -d node.b64 > node
+          base64 -d cases.b64 > cases
+          sha256sum -c SHA256SUMS
+          chmod 700 node cases
+          expected() { set +e; "$@"; rc=$?; set -e; test "$rc" = "$want"; }
+          want=64; expected qemu-aarch64 ./node
+          want=64; expected qemu-aarch64 ./node read not-a-target
+          want=69; expected qemu-aarch64 ./node read shs-stats
+          qemu-aarch64 ./cases
+      - name: Recompile code with Clang and test ARM64 fixtures
+        working-directory: x65-validation
+        run: |
+          set -eu
+          opts=(--target=aarch64-linux-gnu -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack -Wl,-e,_start)
+          clang "${opts[@]}" src/start.S src/node.c -o node-clang
+          clang "${opts[@]}" tests/arm_entry.S tests/node_cases.c src/node.c -o cases-clang
+          qemu-aarch64 ./cases-clang
+          set +e; qemu-aarch64 ./node-clang read shs-stats; rc=$?; set -e; test "$rc" = 69
