@@ -67,14 +67,24 @@ jobs:
           mkdir -p "$O"
           cp inputs/device.config "$O/.config"
           REL=5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4
-          KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION="-android12-9-gki-31998796-abS908EXXSEGZH4" BUILD_NUMBER=)
+          KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION= BUILD_NUMBER=)
           awk '{print $2}' inputs/gki.symvers | sort -u > inputs/abi_symbollist.raw
           "$K/scripts/config" --file "$O/.config" --set-str UNUSED_KSYMS_WHITELIST "$ROOT/inputs/abi_symbollist.raw"
           "${KMAKE[@]}" -j2 olddefconfig 2>&1 | tee report/configure.log
           python3 "$K/scripts/diffconfig" inputs/device.config "$O/.config" | tee report/config-diff.txt
           keys='^(# )?CONFIG_(ARM64|CC_IS_CLANG|MODULES|MODULE_UNLOAD|MODVERSIONS|CFI_CLANG|CFI_CLANG_SHADOW|CFI_PERMISSIVE|LTO|LTO_CLANG|LTO_CLANG_FULL|LTO_CLANG_THIN|KPROBES|KRETPROBES|TRIM_UNUSED_KSYMS|ARM64_PTR_AUTH|ARM64_BTI_KERNEL|SHADOW_CALL_STACK|MODULE_SIG|MODULE_SIG_FORCE|SECURITY_SELINUX)(=| is not set)'
           diff -u <(grep -E "$keys" inputs/device.config | sort) <(grep -E "$keys" "$O/.config" | sort)
+          # Derive the remaining localversion instead of appending the full suffix twice.
+          # The extracted kernel tree is not the enclosing workflow repository.
+          export GIT_CEILING_DIRECTORIES="$ROOT/src"
+          for f in original/*.ko; do modinfo -F vermagic "$f"; done | sort -u | tee report/original-vermagic.txt
+          grep -Fx "$REL SMP preempt mod_unload modversions aarch64" report/original-vermagic.txt
+          BASE=$("${KMAKE[@]}" -s kernelrelease)
+          printf 'BASE=%s\nEXPECTED=%s\n' "$BASE" "$REL" | tee report/release-derivation.txt
+          case "$REL" in "$BASE"*) SUFFIX=${REL#"$BASE"};; *) echo "Unexpected base release; refusing to relabel"; exit 1;; esac
+          KMAKE+=("LOCALVERSION=$SUFFIX")
           "${KMAKE[@]}" -j2 modules_prepare 2>&1 | tee report/prepare.log
+          cat "$O/include/generated/utsrelease.h" | tee report/utsrelease.txt
           grep -Fx "#define UTS_RELEASE \"$REL\"" "$O/include/generated/utsrelease.h"
           cp inputs/gki.symvers "$O/Module.symvers"
           "${KMAKE[@]}" -j2 M="$ROOT/module" modules 2>&1 | tee report/module-build.log
