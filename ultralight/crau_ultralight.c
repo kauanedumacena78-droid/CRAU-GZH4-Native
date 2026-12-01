@@ -44,7 +44,10 @@ static bool valid_policy(struct ul_vote *v)
                !cpumask_test_cpu(7, p->related_cpus)) {
         return false;
     }
-    if (freq_qos_read_value(&p->constraints, FREQ_QOS_MIN) > v->cap)
+    /* Advisory check of the current effective CPUFreq floor. The QoS
+     * core still arbitrates concurrent requests; never change any floor.
+     * freq_qos_read_value is not in the verified GKI export list. */
+    if (READ_ONCE(p->min) > v->cap)
         return false;
     cpufreq_for_each_valid_entry(pos, p->freq_table)
         if (pos->frequency == v->cap)
