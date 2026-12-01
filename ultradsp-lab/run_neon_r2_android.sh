@@ -34,7 +34,7 @@ run() (
         [ "$t" -lt 390 ] || { echo "BLOCKED_TEMP_GE_39C"; return 1; }
         [ "$(cat /sys/class/power_supply/battery/status)" = Discharging ] || { echo "BLOCKED_NOT_DISCHARGING"; return 1; }
     }
-    temp_ok
+    temp_ok || exit 1
     command -v taskset >/dev/null || { echo "BLOCKED_TASKSET"; exit 1; }
     count=0
     for p in /sys/devices/system/cpu/cpufreq/policy[0-9]*; do
@@ -46,14 +46,14 @@ run() (
             if [ ! -e "$online" ] || [ "$(cat "$online")" = 1 ]; then cpu=$n; break; fi
         done
         [ -n "$cpu" ] || { echo "SKIP_NO_ONLINE_CPU=$p"; continue; }
-        temp_ok
+        temp_ok || exit 1
         mask=$(printf '%x' "$((1 << cpu))")
         echo "=== POLICY=${p##*/} CPU=$cpu MASK=$mask ==="
         taskset "$mask" "$TMP/bench" --bench > "$TMP/result" 2>&1 || { cat "$TMP/result"; exit 1; }
         cat "$TMP/result"
         grep -qx 'PASS_NEON_EQUIVALENCE=1' "$TMP/result" || exit 1
         awk '/^ROUND=/{n++;if(NF!=4)bad=1} END{exit !(n==5&&!bad)}' "$TMP/result" || exit 1
-        temp_ok
+        temp_ok || exit 1
         count=$((count+1))
     done
     [ "$count" -eq 3 ] || { echo "BLOCKED_INCOMPLETE_CLUSTERS=$count"; exit 1; }
@@ -64,8 +64,10 @@ run() (
     echo "SYSTEM_SETTINGS_WRITES=0"
 )
 TMP=$(mktemp -d /data/local/tmp/udsp-r2.XXXXXX)
-rc=0
-run > "$LOG" 2>&1 || rc=$?
+set +e
+run > "$LOG" 2>&1
+rc=$?
+set -e
 cat "$LOG"
 echo "LOG=$LOG"
 exit "$rc"
