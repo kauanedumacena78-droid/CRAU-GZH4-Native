@@ -135,9 +135,17 @@ static int ul_set(const char *s, const struct kernel_param *kp)
     mutex_unlock(&ul_lock);
     return ret;
 }
+/* Report our own state without an additional uncorroborated import. */
+static int ul_get(char *buf, const struct kernel_param *kp)
+{
+    buf[0] = READ_ONCE(enabled) ? 'Y' : 'N';
+    buf[1] = '\n';
+    buf[2] = '\0';
+    return 2;
+}
 static const struct kernel_param_ops ul_ops = {
     .set = ul_set,
-    .get = param_get_bool,
+    .get = ul_get,
 };
 module_param_cb(enable, &ul_ops, &enabled, 0600);
 

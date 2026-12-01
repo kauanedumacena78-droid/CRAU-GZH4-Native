@@ -1,0 +1,43 @@
+{
+  "archive": "CRAU_R7_ABI.tar.gz",
+  "archive_sha256": "afe65f6e0dfe1768066b925cddcd06d1766a551a7a6263d65a9d8426769013ad",
+  "method": "Extracted locally from previously supplied original device modules using modprobe --show-modversions, modinfo -F vermagic and sha256. Supplemental reference only; not a replacement for actual runtime validation.",
+  "modules": [
+    {
+      "name": "2_coresight.ko",
+      "sha256": "2681e3bb9795c6ade95d8b785cc736ba461ce2857f0293bc0170a105d8665155",
+      "vermagic": "5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64",
+      "imports": {
+        "module_put": "0x2f166344",
+        "try_module_get": "0x36505ade"
+      }
+    },
+    {
+      "name": "3_dhd.ko",
+      "sha256": "4bf70445378e7ad2f9cb1668b1fd7f2955220d63574e6f1ad17d4c4c41757b6f",
+      "vermagic": "5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64",
+      "imports": {
+        "__sw_hweight64": "0x9f46ced8",
+        "param_ops_bool": "0x65671f08"
+      }
+    },
+    {
+      "name": "4_msm_drm.ko",
+      "sha256": "fd5e7f4e51f5a52f5c1b1b6a5b890ef896183701b92642ac0f0cdfbf5e298633",
+      "vermagic": "5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64",
+      "imports": {
+        "__sw_hweight64": "0x9f46ced8",
+        "param_ops_bool": "0x65671f08"
+      }
+    },
+    {
+      "name": "5_qcom_esoc.ko",
+      "sha256": "633697b58b65905b24518754f1079fa693a223745d3926e96a4f184333f444a0",
+      "vermagic": "5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64",
+      "imports": {
+        "module_put": "0x2f166344",
+        "try_module_get": "0x36505ade"
+      }
+    }
+  ]
+}

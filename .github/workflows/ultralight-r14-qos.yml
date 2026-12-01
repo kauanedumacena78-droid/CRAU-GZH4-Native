@@ -98,13 +98,24 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY' | tee report/abi-gate.txt
-          import pathlib, subprocess, collections
+          import pathlib, subprocess, collections, json, re
           def versions(p):
               s=subprocess.check_output(["modprobe","--show-modversions",str(p)],text=True)
               return {n:int(c,16) for c,n in (l.split()[:2] for l in s.splitlines() if l.strip())}
           stock=collections.defaultdict(set)
           for p in pathlib.Path("original").glob("*.ko"):
               for n,c in versions(p).items(): stock[n].add(c)
+          # Supplemental device-original references extracted from the user's
+          # separately supplied CRAU_R7_ABI.tar.gz. Conflicting CRCs fail closed.
+          ref=json.loads(pathlib.Path("ultralight/stock-crc-reference.json").read_text())
+          assert ref["archive_sha256"]=="afe65f6e0dfe1768066b925cddcd06d1766a551a7a6263d65a9d8426769013ad"
+          for m in ref["modules"]:
+              assert re.fullmatch(r"[a-f0-9]{64}",m["sha256"])
+              assert m["vermagic"]=="5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64"
+              for n,c in m["imports"].items():
+                  assert re.fullmatch(r"0x[0-9a-f]{8}",c)
+                  stock[n].add(int(c,16))
+                  print("SUPPLEMENTAL_DEVICE_REFERENCE",m["name"],m["sha256"],n,c)
           required=versions(pathlib.Path("module/crau_ultralight.ko"))
           assert required.get("module_layout")==0x7c24b32d
           failed=False
