@@ -17,7 +17,7 @@ jobs:
       - name: Install userspace test tools
         run: |
           sudo apt-get -o Acquire::Retries=2 -qq update
-          sudo apt-get -o Acquire::Retries=2 -qy install qemu-user lld
+          sudo apt-get -o Acquire::Retries=2 -qy install qemu-user lld mksh
       - name: Check and execute exact shipping ELF under QEMU
         working-directory: x65-validation
         run: |
@@ -40,3 +40,10 @@ jobs:
           clang "${opts[@]}" tests/arm_entry.S tests/node_cases.c src/node.c -o cases-clang
           qemu-aarch64 ./cases-clang
           set +e; qemu-aarch64 ./node-clang read shs-stats; rc=$?; set -e; test "$rc" = 69
+      - name: Exercise exact release shell and transaction recovery under mksh
+        working-directory: x65-validation
+        run: |
+          set -eu
+          sha256sum -c installer.sha256
+          mksh -n installer.sh
+          python3 tests/test_runtime.py installer.sh --shell "$(command -v mksh)"
