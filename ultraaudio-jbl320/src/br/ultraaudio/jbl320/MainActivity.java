@@ -1,4 +1,4 @@
-package br.ultraaudio.jbl320;
+package br.ultraaudio.jbl320.r4;
 import android.Manifest;
 import android.app.Activity;
 import android.bluetooth.*;
@@ -49,35 +49,65 @@ public final class MainActivity extends Activity {
   boolean bad=false;try{ack(frames(new byte[]{(byte)0xaa,0,2,0x63,(byte)255}).get(0));}catch(IOException e){bad=true;}require(bad,"rejection test");
  }
  @Override public void onCreate(Bundle b){super.onCreate(b);LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(24,24,24,24);
-  status=new TextView(this);status.setText("JBL320 R3.3 Direct BLE. Fora da tomada, volume moderado. Feche o app JBL oficial. Nenhum aumento automatico de volume.");l.addView(status);
-  String[] labels={"Consultar","Aplicar Punchy","Restaurar"};for(int i=0;i<3;i++){final int a=i;Button x=new Button(this);x.setText(labels[i]);x.setOnClickListener(new android.view.View.OnClickListener(){@Override public void onClick(android.view.View v){begin(a);}});l.addView(x);}setContentView(l);}
+  status=new TextView(this);status.setText("JBL320 R4 Outdoor EQ experimental. Feche o app JBL oficial e R3.3. Musica na JBL, bateria, volume moderado. Consulte antes de aplicar.");l.addView(status);
+  String[] labels={"Consultar EQ","Aplicar perfil Outdoor","Restaurar EQ anterior"};for(int i=0;i<3;i++){final int a=i;Button x=new Button(this);x.setText(labels[i]);x.setOnClickListener(new android.view.View.OnClickListener(){@Override public void onClick(android.view.View v){begin(a);}});l.addView(x);}setContentView(l);}
  void begin(int a){if(BUSY.get())return;for(String p:PERMS)if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED){pending=a;requestPermissions(PERMS,10);return;}start(a);}
  @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==10){for(String s:PERMS)if(checkSelfPermission(s)!=PackageManager.PERMISSION_GRANTED){status.setText("BLOCKED_PERMISSION");return;}start(pending);}}
- void start(int a){if(!BUSY.compareAndSet(false,true))return;status.setText("Executando...");new Thread(new Runnable(){@Override public void run(){MainActivity.this.run(a);}},"JBL33").start();}
+ void start(int a){if(!BUSY.compareAndSet(false,true))return;status.setText("Executando...");new Thread(new Runnable(){@Override public void run(){MainActivity.this.run(a);}},"JBL4").start();}
  String route()throws IOException{AudioManager a=getSystemService(AudioManager.class);require(a!=null,"audio manager");List<AudioDeviceInfo> ds=a.getAudioDevicesForAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());require(ds.size()==1&&ds.get(0).getType()==AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,"ambiguous/non-A2DP route");String mac=ds.get(0).getAddress().toUpperCase(Locale.ROOT);require(BluetoothAdapter.checkBluetoothAddress(mac)&&!mac.equals("02:00:00:00:00:00"),"route address unavailable");return mac;}
- void run(int action){StringBuilder log=new StringBuilder("JBL320_R33\nACTION="+action+"\n");try{
+ static long lastClose;
+ Link connect(BluetoothAdapter a,String mac,StringBuilder log)throws Exception{
+  Exception last=null;
+  for(int attempt=1;attempt<=3;attempt++){
+   Thread.sleep(Math.max(0,3500-(SystemClock.elapsedRealtime()-lastClose)));
+   Link l=new Link(a,mac);
+   try{Identity i=l.identity();require(i.on&&!i.mains,"battery mode required");l.open();log.append("CONNECT_ATTEMPT="+attempt+"\nMTU="+l.mtu+"\nMODEL=STAGE_320\nBATTERY="+i.battery+"\nMAINS="+i.mains+"\n");return l;}
+   catch(Exception e){last=e;log.append("CONNECT_ATTEMPT_"+attempt+"="+e.getMessage()+"\n");l.close();}
+  }throw new IOException("connection attempts exhausted",last);
+ }
+ Eq readEq(Link l)throws Exception{return Eq.parse(l.exchange(Eq.QUERY,0xe2).p);}
+ void setEq(Link l,byte[] req)throws Exception{
+  Identity i=l.identity();require(i.on&&!i.mains,"battery mode changed");
+  require(req.length<=l.mtu-3,"MTU insufficient");
+  Eq.ack(l.exchange(req,0).p);
+ }
+ void restoreEq(Link l,Eq old)throws Exception{
+  if(old.preset!=Eq.CUSTOM)require(Eq.preset(old.preset).length<=l.mtu-3,"MTU insufficient for preset rollback");
+  setEq(l,Eq.custom(old.bands));
+  require(readEq(l).same(new Eq(Eq.CUSTOM,old.bands)),"custom restore verification failed");
+  if(old.preset!=Eq.CUSTOM)setEq(l,Eq.preset(old.preset));
+  require(readEq(l).same(old),"full EQ rollback readback mismatch");
+ }
+ void run(int action){StringBuilder log=new StringBuilder("JBL320_R4\nACTION="+action+"\n");boolean attempted=false;try{
   BluetoothManager mgr=getSystemService(BluetoothManager.class);require(mgr!=null,"manager unavailable");BluetoothAdapter a=mgr.getAdapter();require(a!=null&&a.isEnabled(),"Bluetooth off");
-  String mac=route();SharedPreferences prefs=getSharedPreferences("rollback",MODE_PRIVATE);String key="bass_"+mac;
-  try(Link l=new Link(a,mac)){
-   Identity i=l.identity();log.append("MODEL=STAGE_320\nBATTERY="+i.battery+"\nMAINS="+i.mains+"\n");require(i.on&&!i.mains,"battery mode required");
-   l.open();int old=bass(l.exchange(query(),0x62));log.append("BASS_BEFORE="+old+"\n");
+  String mac=route();SharedPreferences prefs=getSharedPreferences("eq_rollback",MODE_PRIVATE);String key="eq_"+mac;
+  try(Link l=connect(a,mac,log)){
+   int bassBefore=bass(l.exchange(query(),0x62));Eq old=readEq(l);Eq target=new Eq(Eq.CUSTOM,Eq.TARGET);
+   log.append("BASS_BEFORE="+bassBefore+"\nEQ_BEFORE="+old.encode()+"\nBACKUP_PRESENT="+prefs.contains(key)+"\n");
    if(action==1){
-    require(!prefs.contains(key),"pending backup: restore or inspect");
-    if(old==2){log.append("RESULT=ALREADY_PUNCHY\n");}else{
-     require(prefs.edit().putInt(key,old).commit(),"backup commit failed");log.append("BACKUP_COMMITTED=1\n");
-     i=l.identity();require(i.on&&!i.mains,"battery mode changed");ack(l.exchange(set(2),0));require(bass(l.exchange(query(),0x62))==2,"readback mismatch");log.append("RESULT=PUNCHY_ACK_READBACK_OK\n");
+    require(bassBefore==2,"Punchy must already be active from R33");
+    require(!prefs.contains(key),"existing backup: restore first");
+    if(old.same(target)){log.append("RESULT=ALREADY_TARGET\n");}
+    else{
+     if(old.preset!=Eq.CUSTOM)require(Eq.preset(old.preset).length<=l.mtu-3,"cannot guarantee preset rollback with current MTU");
+     require(prefs.edit().putString(key,old.encode()).commit(),"backup commit failed");log.append("BACKUP_COMMITTED=1\nEQ_BACKUP="+old.encode()+"\n");
+     attempted=true;setEq(l,Eq.custom(Eq.TARGET));
+     require(readEq(l).same(target),"EQ readback mismatch");
+     require(bass(l.exchange(query(),0x62))==bassBefore,"bass changed externally");
+     log.append("EQ_AFTER="+target.encode()+"\nRESULT=OUTDOOR_EQ_ACK_READBACK_OK\n");
     }
    }else if(action==2){
-    require(prefs.contains(key),"no backup");int prev=prefs.getInt(key,-1);require(prev>=0&&prev<=2,"invalid backup");
-    i=l.identity();require(i.on&&!i.mains,"battery mode changed");ack(l.exchange(set(prev),0));require(bass(l.exchange(query(),0x62))==prev,"rollback mismatch");require(prefs.edit().remove(key).commit(),"backup clear failed");log.append("RESULT=ROLLBACK_READBACK_OK\n");
+    require(prefs.contains(key),"no R4 EQ backup");
+    Eq prev=Eq.decode(prefs.getString(key,""));attempted=true;restoreEq(l,prev);
+    require(prefs.edit().remove(key).commit(),"backup clear failed");log.append("EQ_AFTER="+prev.encode()+"\nRESULT=EQ_ROLLBACK_READBACK_OK\n");
    }else log.append("RESULT=QUERY_OK\n");
   }
- }catch(Exception e){log.append("BLOCKED="+e.getClass().getSimpleName()+": "+e.getMessage()+"\nIF_WRITE_ATTEMPTED_STATE_UNCERTAIN_BACKUP_RETAINED\n");}
- finally{log.append("VOLUME_WRITES=0\nANDROID_AUDIO_WRITES=0\nULTRADSP_WRITES=0\nR6_WRITES=0\nSPL_MEASURED=0\n");try{try(FileOutputStream o=new FileOutputStream(new File(getFilesDir(),"result.txt"))){o.write(log.toString().getBytes(StandardCharsets.UTF_8));o.getFD().sync();}}catch(Exception e){log.append("PRIVATE_LOG_FAILED\n");}
-  try{String name="JBL320_R33_"+System.currentTimeMillis()+".txt";ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/plain");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);v.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);android.net.Uri uri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);require(uri!=null,"export failed");try{try(OutputStream o=getContentResolver().openOutputStream(uri)){require(o!=null,"export stream");o.write(log.toString().getBytes(StandardCharsets.UTF_8));}ContentValues done=new ContentValues();done.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);getContentResolver().update(uri,done,null,null);log.append("RELATORIO=Download/"+name+"\n");}catch(Exception e){getContentResolver().delete(uri,null,null);throw e;}}catch(Exception e){log.append("DOWNLOAD_EXPORT_FAILED\n");}String s=log.toString();runOnUiThread(new Runnable(){@Override public void run(){status.setText(s);BUSY.set(false);}});}}
+ }catch(Exception e){log.append("BLOCKED="+e.getClass().getSimpleName()+": "+e.getMessage()+"\n");if(attempted)log.append("STATE_MAY_HAVE_CHANGED_BACKUP_RETAINED_USE_RESTAURAR\n");else log.append("EQ_WRITE_NOT_ATTEMPTED\n");}
+ finally{log.append("VOLUME_WRITES=0\nANDROID_AUDIO_WRITES=0\nULTRADSP_WRITES=0\nR6_WRITES=0\nBASS_WRITES=0\nSPL_MEASURED=0\n");try{try(FileOutputStream o=new FileOutputStream(new File(getFilesDir(),"result.txt"))){o.write(log.toString().getBytes(StandardCharsets.UTF_8));o.getFD().sync();}}catch(Exception e){log.append("PRIVATE_LOG_FAILED\n");}
+  try{String name="JBL320_R4_"+System.currentTimeMillis()+".txt";ContentValues v=new ContentValues();v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"text/plain");v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,Environment.DIRECTORY_DOWNLOADS);v.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);android.net.Uri uri=getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,v);require(uri!=null,"export failed");try{try(OutputStream o=getContentResolver().openOutputStream(uri)){require(o!=null,"export stream");o.write(log.toString().getBytes(StandardCharsets.UTF_8));}ContentValues done=new ContentValues();done.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);getContentResolver().update(uri,done,null,null);log.append("RELATORIO=Download/"+name+"\n");}catch(Exception e){getContentResolver().delete(uri,null,null);throw e;}}catch(Exception e){log.append("DOWNLOAD_EXPORT_FAILED\n");}String s=log.toString();runOnUiThread(new Runnable(){@Override public void run(){status.setText(s);BUSY.set(false);}});}}
  final class Link implements AutoCloseable{
   final BluetoothAdapter a;final String expected;BluetoothDevice peer;BluetoothGatt g;BluetoothGattCharacteristic tx,rx;
-  final BlockingQueue<Integer> conn=new LinkedBlockingQueue<>(),serv=new LinkedBlockingQueue<>(),desc=new LinkedBlockingQueue<>(),wr=new LinkedBlockingQueue<>();
+  final BlockingQueue<Integer> conn=new LinkedBlockingQueue<>(),serv=new LinkedBlockingQueue<>(),desc=new LinkedBlockingQueue<>(),wr=new LinkedBlockingQueue<>(),mtus=new LinkedBlockingQueue<>(); final CountDownLatch closed=new CountDownLatch(1); volatile int mtu=23;
   final BlockingQueue<Frame> msgs=new ArrayBlockingQueue<>(64);volatile boolean disconnected,invalid;
   Link(BluetoothAdapter a,String m){this.a=a;expected=m;}
   Identity identity()throws Exception{
@@ -89,15 +119,16 @@ public final class MainActivity extends Activity {
    return new Identity(hit.getScanRecord().getServiceData(new ParcelUuid(ADV)));
   }
   final BluetoothGattCallback cb=new BluetoothGattCallback(){
-   @Override public void onConnectionStateChange(BluetoothGatt b,int s,int state){if(s==0&&state==BluetoothProfile.STATE_CONNECTED)conn.offer(0);else{disconnected=true;conn.offer(-1);}}
+   @Override public void onConnectionStateChange(BluetoothGatt b,int s,int state){if(s==0&&state==BluetoothProfile.STATE_CONNECTED)conn.offer(0);else{disconnected=true;conn.offer(s==0?-state-1:s);if(state==BluetoothProfile.STATE_DISCONNECTED)closed.countDown();}}
+   @Override public void onMtuChanged(BluetoothGatt b,int m,int s){if(s==0&&m>=23)mtu=m;mtus.offer(s);}
    @Override public void onServicesDiscovered(BluetoothGatt b,int s){serv.offer(s);}
    @Override public void onDescriptorWrite(BluetoothGatt b,BluetoothGattDescriptor d,int s){if(d.getUuid().equals(CCC))desc.offer(s);}
    @Override public void onCharacteristicWrite(BluetoothGatt b,BluetoothGattCharacteristic c,int s){if(c.getUuid().equals(TX))wr.offer(s);}
    @Override public void onCharacteristicChanged(BluetoothGatt b,BluetoothGattCharacteristic c,byte[] v){if(c.getUuid().equals(RX))try{for(Frame f:frames(v))if(!msgs.offer(f))invalid=true;}catch(Exception e){invalid=true;}}
   };
   void ok(BlockingQueue<Integer> q,String op)throws Exception{Integer n=q.poll(7,TimeUnit.SECONDS);require(n!=null&&n==0&&!disconnected,op+" failed "+n);}
-  void open()throws Exception{require(peer!=null,"peer missing");g=peer.connectGatt(MainActivity.this,false,cb,BluetoothDevice.TRANSPORT_LE);require(g!=null,"connect null");ok(conn,"connect");long when=SystemClock.elapsedRealtime();require(g.discoverServices(),"discover rejected");ok(serv,"discover");BluetoothGattService s=g.getService(SVC);require(s!=null,"service missing");tx=s.getCharacteristic(TX);rx=s.getCharacteristic(RX);require(tx!=null&&rx!=null&&(tx.getProperties()&BluetoothGattCharacteristic.PROPERTY_WRITE)!=0&&(rx.getProperties()&BluetoothGattCharacteristic.PROPERTY_NOTIFY)!=0,"properties");BluetoothGattDescriptor d=rx.getDescriptor(CCC);require(d!=null&&g.setCharacteristicNotification(rx,true),"notification setup");require(g.writeDescriptor(d,BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)==BluetoothStatusCodes.SUCCESS,"descriptor rejected");ok(desc,"subscribe");Thread.sleep(Math.max(0,2500-(SystemClock.elapsedRealtime()-when)));}
-  Frame exchange(byte[] req,int code)throws Exception{require(g!=null&&!invalid&&!disconnected&&route().equals(expected),"link/route changed");require(Arrays.equals(req,query())||(req.length==4&&u(req[0])==0xaa&&u(req[1])==0x63&&u(req[2])==1&&u(req[3])<=2),"command not allowed");msgs.clear();wr.clear();require(g.writeCharacteristic(tx,req,BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)==BluetoothStatusCodes.SUCCESS,"write rejected");ok(wr,"write");long end=SystemClock.elapsedRealtime()+6000;while(SystemClock.elapsedRealtime()<end){require(!disconnected&&!invalid,"invalid link");Frame f=msgs.poll(Math.max(1,end-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);if(f==null)break;if(f.cmd==code&&(code!=0||(f.p.length==2&&u(f.p[0])==0x63)))return f;}throw new IOException("response timeout");}
-  @Override public void close(){if(g!=null){try{g.disconnect();}finally{g.close();g=null;}}}
+  void open()throws Exception{require(peer!=null,"peer missing");g=peer.connectGatt(MainActivity.this,false,cb,BluetoothDevice.TRANSPORT_LE);require(g!=null,"connect null");ok(conn,"connect");long when=SystemClock.elapsedRealtime();if(g.requestMtu(185)){Integer m=mtus.poll(7,TimeUnit.SECONDS);require(m!=null&&!disconnected,"MTU callback timeout");}require(g.discoverServices(),"discover rejected");ok(serv,"discover");BluetoothGattService s=g.getService(SVC);require(s!=null,"service missing");tx=s.getCharacteristic(TX);rx=s.getCharacteristic(RX);require(tx!=null&&rx!=null&&(tx.getProperties()&BluetoothGattCharacteristic.PROPERTY_WRITE)!=0&&(rx.getProperties()&BluetoothGattCharacteristic.PROPERTY_NOTIFY)!=0,"properties");BluetoothGattDescriptor d=rx.getDescriptor(CCC);require(d!=null&&g.setCharacteristicNotification(rx,true),"notification setup");require(g.writeDescriptor(d,BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)==BluetoothStatusCodes.SUCCESS,"descriptor rejected");ok(desc,"subscribe");Thread.sleep(Math.max(0,2500-(SystemClock.elapsedRealtime()-when)));}
+  Frame exchange(byte[] req,int code)throws Exception{require(g!=null&&!invalid&&!disconnected&&route().equals(expected),"link/route changed");require(Arrays.equals(req,query())||Arrays.equals(req,Eq.QUERY)||(req.length>=4&&u(req[0])==0xaa&&u(req[1])==0xe3&&code==0),"command not allowed");msgs.clear();wr.clear();require(g.writeCharacteristic(tx,req,BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)==BluetoothStatusCodes.SUCCESS,"write rejected");ok(wr,"write");long end=SystemClock.elapsedRealtime()+6000;while(SystemClock.elapsedRealtime()<end){require(!disconnected&&!invalid,"invalid link");Frame f=msgs.poll(Math.max(1,end-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);if(f==null)break;if(f.cmd==code&&(code!=0||(f.p.length==2&&u(f.p[0])==u(req[1]))))return f;}throw new IOException("response timeout");}
+  @Override public void close(){if(g!=null){try{g.disconnect();try{closed.await(3,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}}catch(Exception ignored){}finally{try{g.close();}finally{g=null;lastClose=SystemClock.elapsedRealtime();}}}}
  }
 }
