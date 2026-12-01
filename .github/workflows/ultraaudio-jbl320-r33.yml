@@ -17,12 +17,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: android-actions/setup-android@v3
       - name: Compile Android client, sign test APK and verify
         working-directory: ultraaudio-jbl320
         shell: bash
         run: |
           set -euo pipefail
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
           P="$SDK/platforms/android-35/android.jar"
           B="$SDK/build-tools/35.0.0"
