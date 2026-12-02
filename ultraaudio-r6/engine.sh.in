@@ -1,0 +1,209 @@
+#!/system/bin/sh
+# R5: only a temporary, session-scoped effect. No boot hook, no volume/codec writes.
+set -eu
+umask 077
+LOCK=/data/local/tmp/UltraAudioJBL320_R6Projection.lock
+OLD=/data/local/tmp/UltraAudioJBL320_R5.lock
+KEY=bdb946fe1978206cfe2a17d348ea6e8ad8bcfb32694f81ccc6e33f2d98dc0251
+die(){ echo "BLOCKED=$*"; exit 20; }
+[ "$(id -u)" = 0 ] || die root_required
+[ "$(getprop ro.product.model)" = SM-S908E ] && [ "$(getprop ro.build.PDA)" = S908EXXSEGZH4 ] && [ "$(getenforce)" = Enforcing ] || die firmware_or_context
+[ ! -L "$LOCK" ] || die unsafe_lock
+own(){ [ -d "$LOCK" ] && [ "$(stat -c '%u:%a' "$LOCK")" = 0:700 ]; }
+case "$0" in /data/local/tmp/jblr6.??????/engine.sh) internal=1;; *) internal=0;; esac
+mode=${1:-start}
+case "$mode" in
+ status) if own; then cat "$LOCK/state" 2>/dev/null || true; cat "$LOCK/report" 2>/dev/null || true; else echo RUNNING=0; fi; exit 0;;
+ stop) if own; then : > "$LOCK/stop"; echo STOP_REQUESTED=1; else echo RUNNING=0; fi; exit 0;;
+ start|"")
+  [ ! -e "$LOCK" ] || die running_or_stale_lock
+  [ ! -L "$OLD" ] || die unsafe_R5_lock
+  command -v setsid >/dev/null && command -v timeout >/dev/null || die tools_missing
+  D=$(mktemp -d /data/local/tmp/jblr6.XXXXXX) || die temp
+  cp "$0" "$D/engine.sh"; chmod 500 "$D/engine.sh"
+  LOG="/sdcard/Download/JBL320_R6Projection_$(date +%Y%m%d_%H%M%S)_$$.txt"
+  (set -C; : > "$LOG") || die report
+  mkdir -m 700 "$LOCK" || die lock
+  printf 'REPORT=%s\n' "$LOG" > "$LOCK/report"
+  echo STATE=STARTING > "$LOCK/state"
+  setsid /system/bin/sh "$D/engine.sh" __run "$D" </dev/null >> "$LOG" 2>&1 &
+  echo "RELATORIO=$LOG"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+   [ -d "$LOCK" ] || break
+   grep -q '^STATE=ACTIVE' "$LOCK/state" 2>/dev/null && break
+   sleep 1
+  done
+  tail -n 35 "$LOG"
+  [ ! -f "$LOCK/state" ] || cat "$LOCK/state"
+  exit 0;;
+ __run) [ "$internal" = 1 ] && own || die invalid_worker;;
+ *) die 'usage: start|status|stop';;
+esac
+D=$2
+[ "$0" = "$D/engine.sh" ] && [ "$(stat -c '%u:%a' "$D")" = 0:700 ] || die worker_path
+P= FX= S= IO= UIDY= RATE= REF= UPA= AUDIOPID= ATTEMPTED=0
+uptime_s(){ cut -d. -f1 /proc/uptime; }
+cleanup(){
+ rc=$?; trap - EXIT HUP INT TERM
+ : > "$D/stop"
+ if [ -n "$P" ]; then
+  for i in 1 2 3 4 5 6 7 8; do kill -0 "$P" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$P" 2>/dev/null; then kill -TERM "$P" 2>/dev/null || true; echo FORCE_TERMINATION=1; fi
+  for i in 1 2 3; do kill -0 "$P" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$P" 2>/dev/null; then kill -KILL "$P" 2>/dev/null || true; echo FORCED_KILL=1; fi
+  wait "$P" 2>/dev/null || true
+ fi
+ [ ! -f "$D/client" ] || cat "$D/client"
+ ok=1
+ if [ "$ATTEMPTED" = 1 ]; then
+  ok=0
+  for i in 1 2 3 4 5; do
+   if [ "$AUDIOPID" = "$(pidof audioserver 2>/dev/null)" ] && timeout 4 dumpsys media.audio_flinger > "$D/after" 2>&1 &&
+    awk -v s="$S" -v f="$FX" '/^Output thread /{seen=1} /effects for session/ && $NF==s{bad=1} /^[[:space:]]*Effect ID [0-9]+:/ {id=$3;sub(/:$/,"",id);if(f!=""&&id==f)bad=1} END{exit !(seen&&!bad)}' "$D/after" &&
+    grep -qx DISABLE_OK=1 "$D/client" && grep -qx RELEASED=1 "$D/client"; then ok=1; break; fi
+   sleep 1
+  done
+ fi
+ echo "CLEANUP_VERIFIED=$ok EXIT_CODE=$rc"
+ echo VOLUME_WRITES=0; echo GLOBAL_EFFECT_WRITES=0; echo CODEC_WRITES=0; echo JBL_BLE_WRITES=0; echo ULTRADSP_CONFIG_WRITES=0; echo ULTRACOOL_R6_WRITES=0; echo SPL_MEASURED=0
+ if [ "$ok" = 1 ]; then
+  rm -f "$LOCK/state" "$LOCK/report" "$LOCK/stop"; rmdir "$LOCK" 2>/dev/null || true
+  rm -rf "$D"
+ else
+  echo STATE=CLEANUP_UNVERIFIED > "$LOCK/state"
+  echo "PRIVATE_EVIDENCE=$D"
+ fi
+ exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 21' HUP INT TERM
+[ ! -e "$LOCK/stop" ] || exit 21
+echo 'PROFILE=R6_PROJECTION_NATIVE_CANDIDATE'
+# Request graceful R5 shutdown. Never delete its lock, never kill unrelated audio clients.
+if [ -e "$OLD" ]; then
+ [ ! -L "$OLD" ] && [ -d "$OLD" ] && [ "$(stat -c '%u:%a' "$OLD")" = 0:700 ] || die unsafe_R5_lock
+ [ ! -L "$OLD/stop" ] || die unsafe_R5_stop
+ : > "$OLD/stop"
+ echo R5_STOP_REQUESTED=1
+ for i in $(seq 1 45); do [ -e "$OLD" ] || break; sleep 1; done
+ [ ! -e "$OLD" ] || die R5_cleanup_not_verified
+fi
+echo R5_LOCK_ABSENT=1
+# Query Package Manager without assuming UID persists across resets.
+UIDY=$(timeout 5 cmd package list packages -U --user 0 com.google.android.apps.youtube.music 2>/dev/null | awk '$1=="package:com.google.android.apps.youtube.music" {sub(/^uid:/,"",$2);print $2}' || true)
+if [ -z "$UIDY" ]; then
+ UIDY=$(timeout 5 dumpsys package com.google.android.apps.youtube.music | awk '/^[[:space:]]*userId=[0-9]+$/ {sub(/.*userId=/,"");print;exit}' || true)
+fi
+case "$UIDY" in ''|*[!0-9]*) die ytm_uid;; esac
+[ "$UIDY" -ge 10000 ] && [ "$UIDY" -lt 100000 ] || die uid_range
+AUDIOPID=$(pidof audioserver); [ -n "$AUDIOPID" ] || die audio_pid
+cat > "$D/policy.awk" <<'AWK'
+function trim(x){gsub(/^[[:space:]]+|[[:space:]]+$/, "", x);return x}
+function device(){if(port!="" && type ~ /^AUDIO_DEVICE_OUT_BLUETOOTH_A2DP(_HEADPHONES|_SPEAKER)?$/){n++;ports[n]=port;types[n]=type;names[n]=name;addrs[n]=addr}port=type=name=addr=""}
+function out(){if(io!="" && count+0>0){for(j=1;j<=m;j++){if(usage[j] && sess[j]>0)print "ACTIVE|"io"|"sess[j]"|"uid[j]"|"route"|"fmt}}io=count=route=fmt="";m=0;client=0}
+/^[[:space:]]*Available output devices \(/ {device();section=1;seen=1;next}
+/^[[:space:]]*Available input devices \(/ {device();section=0;next}
+/^ Outputs \(/ {out();section=2;next}
+/^ Inputs \(/ {out();section=0;next}
+section==1 && /^  [0-9]+\. Port ID:/ {device();x=$0;sub(/^.*Port ID: /,"",x);split(x,a,";");port=a[1];name=trim(a[2]);gsub(/^"|"$/,"",name);x=$0;sub(/^.*\{/,"",x);split(x,a,",");type=trim(a[1]);addr=x;sub(/^.*@:/,"",addr);sub(/\}.*$/,"",addr);addr=trim(addr);next}
+section==1 && port!="" && /^[[:space:]]+"[^";]+"[[:space:]]*$/ {name=trim($0);gsub(/^"|"$/,"",name);next}
+section==2 && /^  [0-9]+\. Port ID:.*I\/O handle:/ {out();x=$0;sub(/^.*I\/O handle: /,"",x);split(x,a,";");io=a[1];next}
+section==2 && io!="" && /^[[:space:]]+AUDIO_FORMAT_/ && m==0 {fmt=trim($0);next}
+section==2 && io!="" && /Devices: / && m==0 {route=$0;sub(/^.*Devices: /,"",route);route=trim(route);next}
+section==2 && io!="" && /Global active count:/ {count=$NF;next}
+section==2 && io!="" && /^[[:space:]]+[0-9]+\. Port ID:.*Session ID:/ {client=0;if($0 ~ /State: Active([[:space:]]|$)/){x=$0;sub(/^.*Session ID: /,"",x);split(x,a,";");s=a[1];u=a[2];gsub(/[^0-9]/,"",u);if(s~/^[0-9]+$/&&u~/^[0-9]+$/){m++;sess[m]=s;uid[m]=u;usage[m]=0;client=m}};next}
+section==2 && client && /Attributes:/ {if(/Usage: AUDIO_USAGE_MEDIA([[:space:]]|$)/&&/Content type: AUDIO_CONTENT_TYPE_(MUSIC|UNKNOWN)([[:space:]]|$)/)usage[client]=1;client=0;next}
+END{device();out();for(i=1;i<=n;i++)print "DEVICE|"ports[i]"|"types[i]"|"names[i]"|"addrs[i];if(!seen)exit 2}
+AWK
+route(){
+ timeout 3 dumpsys media.audio_policy > "$D/policy" 2>&1 || return 1
+ awk -f "$D/policy.awk" "$D/policy" > "$D/parsed" || return 1
+ awk -F'|' -v u="$UIDY" '
+ $1=="DEVICE"{name=tolower($4);gsub(/[^a-z0-9]/,"",name);if(name~/^(jbl)?partybox(stage)?320$/){n++;port[n]=$2;t[n]=$3;a[n]=$5}}
+ $1=="ACTIVE" && $4==u{m++;io[m]=$2;s[m]=$3;r[m]=$5;fmt[m]=$6}
+ END{if(m!=1)exit 1;for(i=1;i<=n;i++)if(r[1]==("{"t[i]", @:"a[i]"}")&&fmt[1]~/^AUDIO_FORMAT_PCM_16_BIT; 44100; Channel mask: 0x3$/){print port[i]"|"io[1]"|"s[1]"|"t[i]"|"a[i];k++}if(k!=1)exit 1}' "$D/parsed" > "$D/match" || return 1
+ IFS='|' read -r dev io sess typ addr < "$D/match" || return 1
+ case "$dev:$io:$sess" in *[!0-9:]*) return 1;; esac
+ [ "$dev" -gt 0 ] && [ "$io" -gt 0 ] && [ "$sess" -gt 0 ] || return 1
+ [ "$(printf '%s\n%s\n' "$typ" "$addr" | sha256sum | awk '{print $1}')" = "$KEY" ] || return 1
+ timeout 3 dumpsys audio > "$D/audio" 2>&1 || return 1
+ awk -v u="$UIDY" -v s="$sess" -v d="$dev" '
+ /AudioPlaybackConfiguration piid:/ && /state:started([[:space:]]|$)/ && /usage=USAGE_MEDIA([[:space:]]|$)/ && /type:android.media.AudioTrack([[:space:]]|$)/ && /channelMask=0x3([,[:space:]}]|$)/ && $0 ~ ("u/pid:" u "/") {n++;for(i=1;i<=NF;i++){if($i=="sessionId:"s)ss=1;if($i=="deviceIds:["d"]")dd=1}}END{exit !(n==1&&ss&&dd)}' "$D/audio" || return 1
+ printf '%s|%s|%s\n' "$dev" "$io" "$sess"
+}
+mixer(){
+ # Require exact output, no other chain, or the one effect created by this worker.
+ phase=$1
+ timeout 3 dumpsys media.audio_flinger > "$D/flinger" 2>&1 || return 1
+ awk -v h="$IO" -v s="$S" -v mode="$phase" -v f="$FX" -v uuid="$UPA" '
+ function finish(){if(inout&&matchio&&route&&live&&mix&&rate==44100&&fmt=="0x1"&&((mode==0&&chains=="0")||(mode!=0&&chains=="1"&&nfx==1&&exact==1&&good==1&&(mode==1||enabled==1))))n++}
+ /^Output thread /{finish();inout=1;matchio=route=live=0;mix=($0~/\(MIXER\)/);rate=fmt=chains="";nfx=exact=good=enabled=0;sess=0;next}
+ /^Input thread |^Historical Thread Log|^Recording Silenced History|^  Local log:/{finish();inout=0;next}
+ !inout{next}
+ /^  I\/O handle:/{matchio=($NF==h)}
+ /^  Standby: no[[:space:]]*$/{live=1}
+ /^  Sample rate:/{rate=$3}
+ /^  HAL format:/{fmt=$3}
+ /^  Output devices: 0x80 \(AUDIO_DEVICE_OUT_BLUETOOTH_A2DP\)[[:space:]]*$/{route=1}
+ /^  [0-9]+ Effect Chains/{chains=$1}
+ /effects for session/{sess=($NF==s&&$1==1)}
+ /^[[:space:]]*Effect ID [0-9]+:/{nfx++;id=$3;sub(/:$/,"",id);if(sess&&id==f)exact=1}
+ /Session State Registered Internal Enabled Suspended:/{getline;if(sess&&$1==s&&$5=="y"&&$6=="n")enabled=1}
+ sess && /UUID:/ && index(tolower($0),tolower(uuid)) && uuid!="" {good++}
+ END{finish();exit !(n==1)}' "$D/flinger"
+}
+REF=$(route) || die route_not_unique_or_not_enrolled
+sleep 1
+[ "$(route)" = "$REF" ] || die route_changed
+IFS='|' read -r DEV IO S <<EOF
+$REF
+EOF
+echo "UID=$UIDY SESSION=$S IO=$IO DEVICE_PORT=$DEV"
+mixer 0 || die mixer_not_clean
+# Disallow existing chain for target session on ANY output, not merely current mixer.
+awk -v s="$S" '/effects for session/ && $NF==s{bad=1}END{exit bad}' "$D/flinger" || die existing_session_chain
+awk '/^DEX_BEGIN$/{a=1;next}/^DEX_END$/{a=0;exit}a' "$0" | base64 -d | gzip -dc > "$D/engine.dex" || die dex_extract
+[ "$(sha256sum "$D/engine.dex" | awk '{print $1}')" = '@DEXHASH@' ] || die dex_hash
+chmod 400 "$D/engine.dex"
+[ ! -e "$OLD" ] && [ "$(route)" = "$REF" ] && mixer 0 || die final_route
+awk -v s="$S" '/effects for session/ && $NF==s{bad=1}END{exit bad}' "$D/flinger" || die existing_session_chain
+heartbeat(){ uptime_s > "$D/hb.tmp"; mv "$D/hb.tmp" "$D/heartbeat"; }
+heartbeat
+ATTEMPTED=1
+CLASSPATH="$D/engine.dex" /system/bin/app_process /system/bin JblR6 "$S" "$D" > "$D/client" 2>&1 &
+P=$!
+for i in 1 2 3 4 5; do
+ grep -qx CONFIG_READBACK_OK=1 "$D/client" && break
+ kill -0 "$P" 2>/dev/null || die effect_client_exit
+ sleep 1
+done
+grep -qx CONFIG_READBACK_OK=1 "$D/client" || die config_readback
+FX=$(sed -n 's/^EFFECT_ID=//p' "$D/client" | head -n 1)
+UPA=$(sed -n 's/^FACTORY_UUID=//p' "$D/client" | head -n 1)
+case "$FX" in ''|*[!0-9]*) die effect_id;; esac
+[ -n "$UPA" ] || die factory_uuid
+[ ! -e "$OLD" ] && [ ! -e "$LOCK/stop" ] && [ "$(route)" = "$REF" ] && mixer 1 || die pre_enable_chain
+heartbeat
+: > "$D/permit"
+for i in 1 2 3; do grep -qx ENABLED=1 "$D/client" && break; sleep 1; done
+grep -qx ENABLED=1 "$D/client" || die enable_readback
+[ "$(route)" = "$REF" ] && mixer 2 || die enabled_chain_not_verified
+heartbeat
+echo "STATE=ACTIVE SESSION=$S EFFECT_ID=$FX" > "$LOCK/state"
+cat "$D/client"
+echo PROFILE_ACTIVE=1
+echo SUBBASS_BAND_ATTENUATION=1 TRUE_BIQUAD_HPF=0 MBC_IN_USE=0 INPUT_GAIN_DB=0 LIMITER_THRESHOLD_DB=-1
+# Expiring lease: child independently releases if parent cannot renew.
+# No blind reattachment after disconnect or session change.
+while [ ! -e "$LOCK/stop" ] && kill -0 "$P" 2>/dev/null; do
+ [ ! -e "$OLD" ] || die R5_overlap_detected
+ [ "$AUDIOPID" = "$(pidof audioserver 2>/dev/null)" ] || die audioserver_changed
+ [ "$(route)" = "$REF" ] && mixer 2 || die route_or_chain_changed
+ heartbeat
+ sleep 1
+done
+echo SESSION_END=1
+exit 0
+DEX_BEGIN
+@DEXBASE64@
+DEX_END
