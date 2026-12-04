@@ -1,0 +1,53 @@
+name: MPSS Native - GZH4 source evidence
+on:
+  push:
+    branches: [ultramobile-mpss-native-source]
+    paths: ['.github/workflows/ultramobile-mpss-native.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verified Samsung source extraction
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source -p 'SM-S908E_16_Opensource.zip' -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          mkdir evidence
+          python3 - <<'PY'
+          import zipfile,tarfile,pathlib,hashlib,re
+          out=pathlib.Path('evidence')
+          manifest=[]
+          names=re.compile(r'^(qmi_rmnet.*|rmnet_qmi.*|dfc.*|wda.*|qcom_stats.*|.*sleep_stats.*|qcom_glink.*|glink.*|qrtr.*|smp2p.*|qcom_q6v5_mss.*|qcom_q6v5.*|qmi_interface.*|smem.*)\.(c|h)$')
+          for a in sorted(pathlib.Path('.').glob('SM-S908E*.zip')):
+              with zipfile.ZipFile(a) as z:
+                  inner=[n for n in z.namelist() if n.endswith('Kernel.tar.gz') or n.endswith('_kernel.tar.gz')]
+                  assert len(inner)==1,inner
+                  with z.open(inner[0]) as s,tarfile.open(fileobj=s,mode='r|gz') as t:
+                      for m in t:
+                          p=pathlib.PurePosixPath(m.name)
+                          if not m.isfile() or '..' in p.parts or m.size>3000000: continue
+                          if not (names.match(p.name) or ('datarmnet/core/' in m.name and p.suffix in ('.c','.h')) or ('/net/qrtr/' in m.name and p.suffix in ('.c','.h'))): continue
+                          b=t.extractfile(m).read()
+                          k=a.stem+'/'+str(p).lstrip('/')
+                          f=out/k
+                          f.parent.mkdir(parents=True,exist_ok=True)
+                          f.write_bytes(b)
+                          manifest.append(hashlib.sha256(b).hexdigest()+'  '+k)
+          (out/'SHA256SUMS').write_text('\n'.join(manifest)+'\n')
+          assert manifest
+          print('SOURCE_FILES',len(manifest))
+          for x in manifest:
+              if any(y in x for y in ('qmi_rmnet','qcom_stats','sleep_stats','dfc_qmap')): print(x)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UltraMobile-MPSS-GZH4-source-evidence
+          path: evidence/
+          if-no-files-found: error
