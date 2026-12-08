@@ -1,4 +1,4 @@
-name: CRAU179 - GZH4 connectivity external stock build
+name: CRAU179 R1 - GZH4 connectivity external stock build
 on:
   workflow_dispatch:
     inputs:
@@ -75,6 +75,7 @@ jobs:
           grep -q 'r416183b' report/clang-version.txt
           curl -fL --retry 2 --max-time 120 'https://ci.android.com/builds/submitted/13436420/kernel_aarch64/latest/raw/vmlinux.symvers' -o inputs/gki.symvers
           grep -Eq '^0x7c24b32d[[:space:]]+module_layout[[:space:]]' inputs/gki.symvers
+          echo 'ceaa4f3f53a0a0ff32294e3dfda34d51904dacef192d4696e761eee1f0b25f8e  inputs/gki.symvers' | sha256sum -c -
           sha256sum inputs/gki.symvers | tee report/gki-symvers-sha256.txt
           if [ -n "$VENDOR_SYMVERS_ASSET" ]; then
             [[ "$VENDOR_SYMVERS_ASSET" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo 'Invalid exact asset name'; exit 1; }
@@ -111,10 +112,58 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU179-preparation
+          name: CRAU179-R1-preparation
           path: report/
           retention-days: 30
           if-no-files-found: error
+      - name: Resolve native Kbuild selectors from exact source
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib,re,json
+          root=pathlib.Path("src")
+          d=root/"vendor/qcom/opensource/dataipa/drivers/platform/msm"
+          b=root/"kernel_platform/msm-kernel/drivers/bluetooth"
+          assert (d/"Kbuild").is_file() and (b/"bluesleep.c").is_file()
+          # The previous dataipa root Makefile used obj-$(CONFIG_ARCH_QCOM).
+          # Enter the vendor msm Kbuild directly. Derive only module/directory
+          # selectors from the actual source, never alter the GKI .config.
+          selector=re.compile(r'^\s*obj-\$(?:\((CONFIG_[A-Z0-9_]+)\)|\{(CONFIG_[A-Z0-9_]+)\})\s*(?:\+=|:=|=)\s*(.*)$')
+          wanted={"ipa/","gsi/","ipa_v3/","ipa_clients/","ipam.o","gsim.o","ipa_fmwk.o","bluesleep.o"}
+          files=sorted(p for p in d.rglob("*") if p.is_file() and p.name in {"Kbuild","Makefile"})
+          files+= [p for p in (b/"Kbuild",b/"Makefile") if p.is_file()]
+          evidence=[]
+          picked={"dataipa":{},"bluesleep":{}}
+          for p in files:
+              raw=p.read_text(errors="strict")
+              evidence.append("=== "+str(p)+" ===\n"+raw)
+              group="bluesleep" if p.parent==b else "dataipa"
+              for line in re.sub(r'\\\n',' ',raw).splitlines():
+                  m=selector.match(line.split("#",1)[0])
+                  if not m: continue
+                  targets=sorted(set(m.group(3).split()) & wanted)
+                  if group=="bluesleep": targets=[t for t in targets if t=="bluesleep.o"]
+                  else: targets=[t for t in targets if t!="bluesleep.o"]
+                  if targets:
+                      key=m.group(1) or m.group(2)
+                      picked[group].setdefault(key,[]).append({"file":str(p),"line":line,"targets":targets})
+          # Make-only selection, justified by the presence of original modules on the device.
+          # No fake CRC, no config header edits, no forced security or feature switches.
+          pathlib.Path("report/r1-kbuild-full.txt").write_text("\n".join(evidence))
+          pathlib.Path("report/r1-selectors.json").write_text(json.dumps(picked,indent=2))
+          for group,values in picked.items():
+              pathlib.Path("inputs/"+group+"-selectors").write_text("".join(k+"=m\n" for k in sorted(values)))
+          print(json.dumps(picked,indent=2))
+          for group,values in picked.items():
+              for k in values:
+                  assert not re.search(r'CFI|LTO|MODVERSIONS|MODULE_SIG|SELINUX|SECURITY|ARCH_',k),k
+          PY
+          cat report/r1-kbuild-full.txt
+          find src/vendor/qcom/opensource/dataipa -maxdepth 3 -type f \( -name Android.mk -o -name '*.mk' -o -name 'Kconfig*' \) -print | tee report/r1-vendor-build-files.txt
+          while IFS= read -r f; do
+            echo "=== $f ==="
+            grep -nE 'CONFIG_|KBUILD|LOCAL_MODULE|IPA|GSI' "$f" || true
+          done < report/r1-vendor-build-files.txt | tee report/r1-vendor-build-flags.txt
       - name: Compile stock connectivity modules with native Kbuild
         run: |
           set -euo pipefail
@@ -123,6 +172,8 @@ jobs:
           K="$ROOT/src/kernel_platform/common"
           O="$ROOT/out"
           D="$ROOT/src/vendor/qcom/opensource/dataipa"
+          M="$D/drivers/platform/msm"
+          B="$ROOT/src/kernel_platform/msm-kernel/drivers/bluetooth"
           REL=5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4
           KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION="-android12-9-gki-31998796-abS908EXXSEGZH4" BUILD_NUMBER=)
           export ANDROID_BUILD_TOP="$ROOT/src"
@@ -131,48 +182,44 @@ jobs:
           export KERNEL_SRC="$K" KERNEL_OUT="$O"
           extra=()
           if [ -s inputs/vendor.symvers ]; then extra+=("KBUILD_EXTRA_SYMBOLS=$ROOT/inputs/vendor.symvers"); fi
-          # Preserve the actual vendor Kbuild/Makefiles. Do not invent module objects, flags or CRCs.
-          find "$D" -type f \( -name Kbuild -o -name Makefile \) -print | tee report/dataipa-kbuild-paths.txt
-          for f in "$D/Kbuild" "$D/Makefile"; do
-            if [ -f "$f" ]; then { echo "=== $f ==="; cat "$f"; } >> report/dataipa-root-kbuild.txt; fi
-          done
-          test -f "$D/Kbuild" || test -f "$D/Makefile"
-          # Stock build first. No experimental patches; do not suppress unresolved modpost symbols.
+          mapfile -t ipa_select < inputs/dataipa-selectors
+          mapfile -t bt_select < inputs/bluesleep-selectors
           unset KBUILD_MODPOST_WARN KBUILD_MODPOST_NOFINAL
+          sha256sum "$O/.config" "$O/include/generated/autoconf.h" > report/r1-config-before.sha
+          # No preexisting module may satisfy the output gate.
+          for n in ipam gsim; do
+            if find "$D" -type f -name "$n.ko" -print -quit | grep -q .; then echo "Preexisting $n.ko"; exit 1; fi
+          done
+          test ! -e "$B/bluesleep.ko"
           set +e
-          timeout --kill-after=30s 30m "${KMAKE[@]}" -j2 M="$D" "${extra[@]}" modules 2>&1 | tee report/dataipa-build.log
+          timeout --kill-after=30s 35m "${KMAKE[@]}" -j2 M="$M" "${ipa_select[@]}" "${extra[@]}" modules 2>&1 | tee report/dataipa-build.log
           rc=("${PIPESTATUS[@]}")
+          timeout --kill-after=30s 20m "${KMAKE[@]}" -j2 M="$B" "${bt_select[@]}" "${extra[@]}" bluesleep.ko 2>&1 | tee report/bluesleep-build.log
+          brc=("${PIPESTATUS[@]}")
           set -e
           printf 'dataipa_exit=%s\ndataipa_tee=%s\n' "${rc[0]}" "${rc[1]}" | tee report/dataipa-exit.txt
-          # Locate BlueSleep source without guessing a source variant. Multiple identical source copies
-          # are not enough to establish identical Kbuild context; report ambiguity rather than choosing.
-          python3 - <<'PY'
-          import pathlib, re
-          root=pathlib.Path("src")
-          candidates=[]
-          for p in root.rglob("bluesleep.c"):
-              if not p.is_file(): continue
-              makefiles=[p.parent/n for n in ("Kbuild","Makefile") if (p.parent/n).is_file()]
-              if any(re.search(r"\bbluesleep\.o\b",m.read_text(errors="replace")) for m in makefiles):
-                  candidates.append(p.parent.resolve())
-          candidates=sorted(set(candidates))
-          pathlib.Path("report/bluesleep-source-paths.txt").write_text("\n".join(map(str,candidates))+"\n")
-          if len(candidates)==1:
-              pathlib.Path("inputs/bluesleep-dir").write_text(str(candidates[0])+"\n")
-          PY
-          if [ -s inputs/bluesleep-dir ]; then
-            B=$(cat inputs/bluesleep-dir)
-            set +e
-            timeout --kill-after=30s 15m "${KMAKE[@]}" -j2 M="$B" "${extra[@]}" modules 2>&1 | tee report/bluesleep-build.log
-            brc=("${PIPESTATUS[@]}")
-            set -e
-            printf 'bluesleep_exit=%s\nbluesleep_tee=%s\n' "${brc[0]}" "${brc[1]}" | tee report/bluesleep-exit.txt
-          else
-            echo 'BLUESLEEP_BLOCKED: source Kbuild absent or ambiguous' | tee report/bluesleep-exit.txt
-          fi
+          printf 'bluesleep_exit=%s\nbluesleep_tee=%s\n' "${brc[0]}" "${brc[1]}" | tee report/bluesleep-exit.txt
           find "$D" -type f -name '*.ko' -print | tee report/dataipa-module-paths.txt
+          find "$B" -maxdepth 1 -type f -name 'bluesleep.ko' -print | tee report/bluesleep-module-paths.txt
+          sha256sum -c report/r1-config-before.sha
           test ! -e "$O/vmlinux"
-          test "${rc[0]}" = 0 && test "${rc[1]}" = 0
+          failed=0
+          for n in ipam gsim; do
+            if ! find "$D" -type f -name "$n.ko" -size +0c -print -quit | grep -q .; then
+              echo "R1_MISSING_OUTPUT=$n" | tee -a report/r1-output-gate.txt
+              failed=1
+            fi
+          done
+          if [ "${rc[0]}" != 0 ] || [ "${rc[1]}" != 0 ]; then failed=1; fi
+          if [ "${brc[0]}" = 0 ] && [ "${brc[1]}" = 0 ] && [ -s "$B/bluesleep.ko" ]; then
+            echo 'BLUESLEEP_BUILT_UNVERIFIED' | tee -a report/r1-output-gate.txt
+            modinfo "$B/bluesleep.ko" > report/bluesleep-modinfo.txt
+            modprobe --show-modversions "$B/bluesleep.ko" > report/bluesleep-imports.txt
+          else
+            echo 'BLUESLEEP_NOT_BUILT' | tee -a report/r1-output-gate.txt
+          fi
+          test "$failed" = 0
+          echo 'IPA_GSI_OUTPUTS_PRESENT' | tee -a report/r1-output-gate.txt
       - name: Compare stock IPA and GSI against device reference
         run: |
           set -euo pipefail
@@ -238,7 +285,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU179-connectivity-external-evidence
+          name: CRAU179-R1-connectivity-external-evidence
           path: report/
           retention-days: 30
           if-no-files-found: error
