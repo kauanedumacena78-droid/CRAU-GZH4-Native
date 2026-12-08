@@ -3,15 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       runner_label:
-        description: "Existing trusted runner label; choose a >=16 GiB runner for recovery"
+        description: "Existing GitHub-hosted Ubuntu x64 larger-runner label, nominal 32 GiB RAM or more"
         required: true
-        default: ubuntu-24.04
         type: string
-      allow_low_memory:
-        description: "Explicitly allow experimental build on a runner below 15 GiB RAM"
-        required: true
-        default: false
-        type: boolean
+concurrency:
+  group: crau175-r8-stock-build
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -22,14 +19,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: R6 - admit runner resources before expensive work
-        env:
-          ALLOW_LOW_MEMORY: ${{ inputs.allow_low_memory }}
+      - name: R8 - admit larger hosted runner before expensive work
         run: |
           set -euo pipefail
           mkdir -p report
           {
-            echo 'CRAU175_R7=1'
+            echo 'CRAU175_R8=1'
             date -u +%FT%TZ
             free -m
             df -h .
@@ -37,12 +32,12 @@ jobs:
             cat /proc/self/cgroup
           } | tee report/r6-runner.txt
           ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
-          # 15 GiB usable RAM accommodates nominal 16 GiB hosts.
-          if [ "$ram" -lt 15728640 ] && [ "$ALLOW_LOW_MEMORY" != true ]; then
-            echo 'R6_RESOURCE_GATE: low RAM; select an existing trusted >=16 GiB runner or explicitly opt in to low-memory mode' | tee -a report/r6-runner.txt
-            exit 1
-          fi
-          cpu_set=$(python3 -c 'import os,sys; n=2 if int(sys.argv[1])<15728640 else 4; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:n])))' "$ram")
+          # R7 reached almost 20 GiB combined RAM+swap pressure. Require headroom.
+          # This is a conservative admission threshold, not a proven minimum.
+          [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo 'R8_RESOURCE_GATE: this workflow requires an ephemeral GitHub-hosted runner' | tee -a report/r6-runner.txt; exit 1; }
+          [ "$(uname -m)" = x86_64 ] || { echo 'R8_RESOURCE_GATE: x86_64 host required by pinned Clang'; exit 1; }
+          [ "$ram" -ge 31457280 ] || { echo 'R8_RESOURCE_GATE: require 30 GiB usable physical RAM (nominal >=32 GiB)' | tee -a report/r6-runner.txt; exit 1; }
+          cpu_set=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:4])))')
           test -n "$cpu_set"
           jobs=$(taskset -c "$cpu_set" nproc)
           printf 'CRAU_CPUSET=%s\nCRAU_JOBS=%s\n' "$cpu_set" "$jobs" | tee -a "$GITHUB_ENV" report/r6-runner.txt
@@ -128,39 +123,19 @@ jobs:
           done
           echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
           df -h .
-      - name: R7 - adapt swap using measured disk budget
+      - name: R8 - confirm physical memory and output disk budget
         run: |
           set -euo pipefail
           mkdir -p report
           ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
-          available=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')
+          available=$(df -Pk . | awk 'NR==2{print $4}')
           free -m | tee report/swap-before.txt
-          # R7: restore the 16 GiB reserve used in R5, rather than R6's 24 GiB.
-          # R6 reached this step with ~26 GiB available; 16 GiB leaves ~10 GiB for swap.
-          reserve=16777216
-          printf 'R7_DISK_AVAILABLE_KIB=%s\nR7_DISK_RESERVE_KIB=%s\n' "$available" "$reserve" | tee report/r7-disk-budget.txt
-          [ "$available" -ge "$reserve" ] || { echo 'R7_RESOURCE_GATE: insufficient output disk'; exit 1; }
-          extra=0
-          if [ "$ram" -lt 15728640 ]; then
-            extra=$(( (available-reserve)/1048576 ))
-            [ "$extra" -le 12 ] || extra=12
-            [ "$extra" -ge 8 ] || { echo 'R7_RESOURCE_GATE: low-memory build needs 8 GiB additional swap and 16 GiB output reserve'; exit 1; }
-          fi
-          if [ "$extra" -gt 0 ]; then
-            F="$RUNNER_TEMP/crau-r7.swap"
-            test ! -e "$F"
-            sudo install -m 600 /dev/null "$F"
-            sudo dd if=/dev/zero of="$F" bs=1M count="$((extra*1024))" conv=fsync status=progress
-            sudo mkswap "$F"
-            sudo swapon "$F"
-            swapon --show=NAME --noheadings | grep -Fx "$F"
-          fi
           swapon --show --bytes | tee report/swap-active.txt
-          free -m | tee report/swap-after.txt
           df -h . "$RUNNER_TEMP" | tee report/disk-after-swap.txt
-          remaining=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')
-          printf 'R7_EXTRA_SWAP_GIB=%s\nR7_REMAINING_DISK_KIB=%s\n' "$extra" "$remaining" | tee -a report/r7-disk-budget.txt
-          [ "$remaining" -ge 15728640 ] || { echo 'R7_RESOURCE_GATE: post-allocation disk below 15 GiB'; exit 1; }
+          printf 'R8_RAM_KIB=%s\nR8_OUTPUT_DISK_KIB=%s\n' "$ram" "$available" | tee report/r8-resource-budget.txt
+          [ "$ram" -ge 31457280 ] || { echo 'R8_RESOURCE_GATE: insufficient physical RAM'; exit 1; }
+          [ "$available" -ge 25165824 ] || { echo 'R8_RESOURCE_GATE: require 24 GiB free output disk after setup'; exit 1; }
+          echo 'R8_RESOURCE_GATE_PASS: no additional disk swap provisioned' | tee -a report/r8-resource-budget.txt
       - name: CRAU R5 - constrain LLD and inspect runner resources
         run: |
           set -euo pipefail
@@ -239,7 +214,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU175-R6-prebuild-evidence
+          name: CRAU175-R8-prebuild-evidence
           path: report/
           retention-days: 30
           if-no-files-found: error
@@ -309,7 +284,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU175-stock-build-evidence
+          name: CRAU175-R8-stock-build-evidence
           path: report/
           retention-days: 30
           if-no-files-found: error
@@ -396,7 +371,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU175-R6-device-stock-abi
+          name: CRAU175-R8-device-stock-abi
           path: report/
           retention-days: 30
           if-no-files-found: warn
