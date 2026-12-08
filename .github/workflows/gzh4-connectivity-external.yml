@@ -1,4 +1,4 @@
-name: CRAU179 R1 - GZH4 connectivity external stock build
+name: CRAU179 R2 - GZH4 connectivity external stock build
 on:
   workflow_dispatch:
     inputs:
@@ -112,7 +112,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU179-R1-preparation
+          name: CRAU179-R2-preparation
           path: report/
           retention-days: 30
           if-no-files-found: error
@@ -164,6 +164,76 @@ jobs:
             echo "=== $f ==="
             grep -nE 'CONFIG_|KBUILD|LOCAL_MODULE|IPA|GSI' "$f" || true
           done < report/r1-vendor-build-files.txt | tee report/r1-vendor-build-flags.txt
+      - name: Resolve exact Waipio vendor headers and native feature config
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          D="$ROOT/src/vendor/qcom/opensource/dataipa"
+          V="$ROOT/src/kernel_platform/msm-kernel"
+          K="$ROOT/src/kernel_platform/common"
+          test -s "$D/config/dataipa_vendor.h"
+          test -s "$D/config/dataipa_GKI.conf"
+          grep -F 'ifeq ($(CONFIG_ARCH_WAIPIO), y)' "$D/drivers/platform/msm/Kbuild"
+          grep -F 'dataipa_vendor.h' "$D/drivers/platform/msm/Kbuild"
+          grep -F 'dataipa_GKI.conf' "$D/drivers/platform/msm/Kbuild"
+          cp "$D/config/dataipa_vendor.h" report/r2-dataipa_vendor.h
+          cp "$D/config/dataipa_GKI.conf" report/r2-dataipa_GKI.conf
+          cat report/r2-dataipa_GKI.conf
+          python3 - <<'PY'
+          import pathlib,json,re
+          root=pathlib.Path("src").resolve()
+          d=root/"vendor/qcom/opensource/dataipa"
+          v=root/"kernel_platform/msm-kernel"
+          k=root/"kernel_platform/common"
+          wanted={"ipa":["linux/ipa.h","linux/msm_gsi.h"],"bt":["linux/platform_data/msm_geni_serial.h"]}
+          found={}
+          # Only include roots from the exact Samsung source, not downloaded replacement headers.
+          for group,names in wanted.items():
+              found[group]={}
+              for name in names:
+                  candidates=[]
+                  for base in (d,v,k):
+                      candidates += [p for p in base.rglob(pathlib.PurePosixPath(name).name) if p.is_file() and str(p).endswith("/"+name)]
+                  candidates=sorted(set(candidates))
+                  print(group,name,*map(str,candidates),sep="\n  ")
+                  # Prefer dataipa's own interface for IPA/GSI; prefer msm-kernel for platform UART.
+                  pref=[p for p in candidates if p.is_relative_to(d if group=="ipa" else v)]
+                  selected=pref or candidates
+                  assert len(selected)==1, ("missing/ambiguous native header",name,list(map(str,selected)))
+                  p=selected[0]
+                  for _ in pathlib.PurePosixPath(name).parts: p=p.parent
+                  found[group][name]=str(p)
+          pathlib.Path("report/r2-header-roots.json").write_text(json.dumps(found,indent=2))
+          for group,entries in found.items():
+              roots=list(dict.fromkeys(entries.values()))
+              # msm-kernel vendor interfaces are needed by both drivers; existing include roots only.
+              for p in (v/"include",v/"include/uapi",d/"include",d/"include/uapi"):
+                  if p.is_dir() and str(p) not in roots and (group=="ipa" or p.is_relative_to(v)):
+                      roots.append(str(p))
+              pathlib.Path("inputs/r2-"+group+"-includes").write_text(" ".join("-I"+p for p in roots)+"\n")
+          PY
+          # Use GNU make itself to evaluate the exact vendor feature file for Waipio.
+          # Import only feature selectors that the vendor file actually assigns.
+          python3 - <<'PY'
+          import pathlib,re
+          p=pathlib.Path("report/r2-dataipa_GKI.conf")
+          keys=sorted(set(re.findall(r'^\s*(CONFIG_[A-Z0-9_]+)\s*(?:\?=|\+=|:=|=)',p.read_text(),re.M)))
+          assert keys, "No native feature selectors found"
+          assert not any(re.search(r'CFI|LTO|MODVERSIONS|MODULE_SIG|SELINUX|SECURITY|ARCH_',k) for k in keys),keys
+          makefile="include "+str(p.resolve())+"\n.PHONY: dump\ndump:\n"
+          for k in keys: makefile+="\t@printf '%s=%s\\n' '"+k+"' '$("+k+")'\n"
+          pathlib.Path("inputs/r2-vendor.mk").write_text(makefile)
+          PY
+          make --no-print-directory -f inputs/r2-vendor.mk CONFIG_ARCH_WAIPIO=y dump | tee report/r2-vendor-selectors.txt
+          python3 - <<'PY'
+          import pathlib,re
+          values=[]
+          for line in pathlib.Path("report/r2-vendor-selectors.txt").read_text().splitlines():
+              assert re.fullmatch(r'CONFIG_[A-Z0-9_]+=(?:y|m|n|)',line),("unexpected vendor selector",line)
+              if not line.endswith("="): values.append(line)
+          assert "CONFIG_IPA3=m" in values and "CONFIG_GSI=m" in values,values
+          pathlib.Path("inputs/r2-native-selectors").write_text("\n".join(values)+"\n")
+          PY
       - name: Compile stock connectivity modules with native Kbuild
         run: |
           set -euo pipefail
@@ -182,8 +252,14 @@ jobs:
           export KERNEL_SRC="$K" KERNEL_OUT="$O"
           extra=()
           if [ -s inputs/vendor.symvers ]; then extra+=("KBUILD_EXTRA_SYMBOLS=$ROOT/inputs/vendor.symvers"); fi
-          mapfile -t ipa_select < inputs/dataipa-selectors
+          mapfile -t ipa_select < inputs/r2-native-selectors
           mapfile -t bt_select < inputs/bluesleep-selectors
+          ipa_includes=$(cat inputs/r2-ipa-includes)
+          bt_includes=$(cat inputs/r2-bt-includes)
+          # CONFIG_ARCH_WAIPIO=y is a make-only selector for the native Kbuild branch.
+          # Keep the original generated GKI config unchanged; native vendor header
+          # is included by the source's own Waipio Kbuild.
+          test -n "$ipa_includes" && test -n "$bt_includes"
           unset KBUILD_MODPOST_WARN KBUILD_MODPOST_NOFINAL
           sha256sum "$O/.config" "$O/include/generated/autoconf.h" > report/r1-config-before.sha
           # No preexisting module may satisfy the output gate.
@@ -192,9 +268,9 @@ jobs:
           done
           test ! -e "$B/bluesleep.ko"
           set +e
-          timeout --kill-after=30s 35m "${KMAKE[@]}" -j2 M="$M" "${ipa_select[@]}" "${extra[@]}" modules 2>&1 | tee report/dataipa-build.log
+          timeout --kill-after=30s 35m "${KMAKE[@]}" -j2 M="$M" CONFIG_ARCH_WAIPIO=y "${ipa_select[@]}" "KCFLAGS=$ipa_includes" "${extra[@]}" modules 2>&1 | tee report/dataipa-build.log
           rc=("${PIPESTATUS[@]}")
-          timeout --kill-after=30s 20m "${KMAKE[@]}" -j2 M="$B" "${bt_select[@]}" "${extra[@]}" bluesleep.ko 2>&1 | tee report/bluesleep-build.log
+          timeout --kill-after=30s 20m "${KMAKE[@]}" -j2 M="$B" "${bt_select[@]}" "KCFLAGS=$bt_includes" "${extra[@]}" bluesleep.ko 2>&1 | tee report/bluesleep-build.log
           brc=("${PIPESTATUS[@]}")
           set -e
           printf 'dataipa_exit=%s\ndataipa_tee=%s\n' "${rc[0]}" "${rc[1]}" | tee report/dataipa-exit.txt
@@ -285,7 +361,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CRAU179-R1-connectivity-external-evidence
+          name: CRAU179-R2-connectivity-external-evidence
           path: report/
           retention-days: 30
           if-no-files-found: error
