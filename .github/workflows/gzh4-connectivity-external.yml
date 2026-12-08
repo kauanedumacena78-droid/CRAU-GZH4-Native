@@ -1,0 +1,244 @@
+name: CRAU179 - GZH4 connectivity external stock build
+on:
+  workflow_dispatch:
+    inputs:
+      input_release:
+        description: Existing private release containing the original U10 device config archive
+        required: true
+        default: gzh4-source
+      vendor_symvers_asset:
+        description: "Optional existing vendor Module.symvers release asset; leave blank initially"
+        required: false
+        default: ""
+        type: string
+      vendor_symvers_sha256:
+        description: "SHA-256 of that exact asset, required if asset specified"
+        required: false
+        default: ""
+        type: string
+concurrency:
+  group: crau179-connectivity-external
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_RELEASE: ${{ inputs.input_release }}
+      VENDOR_SYMVERS_ASSET: ${{ inputs.vendor_symvers_asset }}
+      VENDOR_SYMVERS_SHA: ${{ inputs.vendor_symvers_sha256 }}
+    steps:
+      - name: Restore exact sources and original config
+        run: |
+          set -euo pipefail
+          mkdir -p src inputs report original
+          gh release view "$INPUT_RELEASE" --json assets --jq '.assets[].name' | tee report/release-assets.txt
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          rm SM-S908E_16_Opensource.zip SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          test -f src/kernel_platform/common/Makefile
+          test -f src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+          gh release download "$INPUT_RELEASE" -p 'S22_U10_Undervolt*.tar.gz' -D inputs
+          sha256sum inputs/* | tee report/input-sha256.txt
+          python3 - <<'PY'
+          import gzip, pathlib, tarfile, zipfile
+          archives=list(pathlib.Path("inputs").glob("S22_U10_Undervolt*.tar.gz"))
+          assert len(archives)==1
+          with tarfile.open(archives[0]) as t:
+              cfg=[m for m in t.getmembers() if m.isfile() and pathlib.PurePosixPath(m.name).name=="config.gz"]
+              data={gzip.decompress(t.extractfile(m).read()) for m in cfg}
+              assert len(data)==1, "original config missing or ambiguous"
+              pathlib.Path("inputs/device.config").write_bytes(data.pop())
+              for i,m in enumerate(t.getmembers()):
+                  if m.isfile() and m.name.endswith(".ko"):
+                      pathlib.Path("original",str(i)+".ko").write_bytes(t.extractfile(m).read())
+          assert list(pathlib.Path("original").glob("*.ko"))
+          PY
+          echo 'ab6d117b40035b4e32676cbb186f7a85f1e2341550cf127f3d0443e18804e7fd  inputs/device.config' | sha256sum -c -
+      - name: Acquire toolchain and GKI symbols
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi kmod binutils dwarves device-tree-compiler
+          mkdir -p clang
+          curl -fL --retry 2 --max-time 600 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/3f17560d9bd078537f29294c2bcf80b591821a09/clang-r416183b.tar.gz' -o clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          clang/bin/clang --version | tee report/clang-version.txt
+          grep -q 'clang version 12\.0\.5' report/clang-version.txt
+          grep -q 'r416183b' report/clang-version.txt
+          curl -fL --retry 2 --max-time 120 'https://ci.android.com/builds/submitted/13436420/kernel_aarch64/latest/raw/vmlinux.symvers' -o inputs/gki.symvers
+          grep -Eq '^0x7c24b32d[[:space:]]+module_layout[[:space:]]' inputs/gki.symvers
+          sha256sum inputs/gki.symvers | tee report/gki-symvers-sha256.txt
+          if [ -n "$VENDOR_SYMVERS_ASSET" ]; then
+            [[ "$VENDOR_SYMVERS_ASSET" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo 'Invalid exact asset name'; exit 1; }
+            [[ "$VENDOR_SYMVERS_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo 'Exact vendor symvers SHA required'; exit 1; }
+            mkdir -p inputs/vendor
+            gh release download "$INPUT_RELEASE" -p "$VENDOR_SYMVERS_ASSET" -D inputs/vendor
+            printf '%s  %s\n' "$VENDOR_SYMVERS_SHA" "inputs/vendor/$VENDOR_SYMVERS_ASSET" | sha256sum -c -
+            cp "inputs/vendor/$VENDOR_SYMVERS_ASSET" inputs/vendor.symvers
+          fi
+      - name: Prepare GKI headers without linking vmlinux
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          ROOT="$PWD"
+          K="$ROOT/src/kernel_platform/common"
+          O="$ROOT/out"
+          mkdir -p "$O"
+          cp inputs/device.config "$O/.config"
+          REL=5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4
+          KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION="-android12-9-gki-31998796-abS908EXXSEGZH4" BUILD_NUMBER=)
+          awk '{print $2}' inputs/gki.symvers | sort -u > inputs/abi_symbollist.raw
+          "$K/scripts/config" --file "$O/.config" --set-str UNUSED_KSYMS_WHITELIST "$ROOT/inputs/abi_symbollist.raw"
+          "${KMAKE[@]}" -j2 olddefconfig 2>&1 | tee report/configure.log
+          python3 "$K/scripts/diffconfig" inputs/device.config "$O/.config" | tee report/config-diff.txt
+          # Only the location of the ABI whitelist may differ. Do not relax CFI, LTO or signatures.
+          diff -u <(grep -E '^(CONFIG_|# CONFIG_)' inputs/device.config | grep -v '^CONFIG_UNUSED_KSYMS_WHITELIST=' | sort) <(grep -E '^(CONFIG_|# CONFIG_)' "$O/.config" | grep -v '^CONFIG_UNUSED_KSYMS_WHITELIST=' | sort)
+          "${KMAKE[@]}" -j2 modules_prepare 2>&1 | tee report/prepare.log
+          grep -Fx "#define UTS_RELEASE \"$REL\"" "$O/include/generated/utsrelease.h"
+          cp inputs/gki.symvers "$O/Module.symvers"
+          test -s "$O/Module.symvers"
+          test ! -e "$O/vmlinux"
+          echo 'EXTERNAL_PREPARED_NO_GLOBAL_VMLINUX' | tee report/prepared.txt
+      - name: Preserve preparation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU179-preparation
+          path: report/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Compile stock connectivity modules with native Kbuild
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          ROOT="$PWD"
+          K="$ROOT/src/kernel_platform/common"
+          O="$ROOT/out"
+          D="$ROOT/src/vendor/qcom/opensource/dataipa"
+          REL=5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4
+          KMAKE=(make -C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- LOCALVERSION="-android12-9-gki-31998796-abS908EXXSEGZH4" BUILD_NUMBER=)
+          export ANDROID_BUILD_TOP="$ROOT/src"
+          export BUILD_TARGET=b0q_gbl_openx MODEL=b0q PROJECT_NAME=b0q REGION=gbl CARRIER=openx TARGET_BUILD_VARIANT=user
+          export CHIPSET_NAME=waipio TARGET_PRODUCT=gki TARGET_BOARD_PLATFORM=gki
+          export KERNEL_SRC="$K" KERNEL_OUT="$O"
+          extra=()
+          if [ -s inputs/vendor.symvers ]; then extra+=("KBUILD_EXTRA_SYMBOLS=$ROOT/inputs/vendor.symvers"); fi
+          # Preserve the actual vendor Kbuild/Makefiles. Do not invent module objects, flags or CRCs.
+          find "$D" -type f \( -name Kbuild -o -name Makefile \) -print | tee report/dataipa-kbuild-paths.txt
+          for f in "$D/Kbuild" "$D/Makefile"; do
+            if [ -f "$f" ]; then { echo "=== $f ==="; cat "$f"; } >> report/dataipa-root-kbuild.txt; fi
+          done
+          test -f "$D/Kbuild" || test -f "$D/Makefile"
+          # Stock build first. No experimental patches; do not suppress unresolved modpost symbols.
+          unset KBUILD_MODPOST_WARN KBUILD_MODPOST_NOFINAL
+          set +e
+          timeout --kill-after=30s 30m "${KMAKE[@]}" -j2 M="$D" "${extra[@]}" modules 2>&1 | tee report/dataipa-build.log
+          rc=("${PIPESTATUS[@]}")
+          set -e
+          printf 'dataipa_exit=%s\ndataipa_tee=%s\n' "${rc[0]}" "${rc[1]}" | tee report/dataipa-exit.txt
+          # Locate BlueSleep source without guessing a source variant. Multiple identical source copies
+          # are not enough to establish identical Kbuild context; report ambiguity rather than choosing.
+          python3 - <<'PY'
+          import pathlib, re
+          root=pathlib.Path("src")
+          candidates=[]
+          for p in root.rglob("bluesleep.c"):
+              if not p.is_file(): continue
+              makefiles=[p.parent/n for n in ("Kbuild","Makefile") if (p.parent/n).is_file()]
+              if any(re.search(r"\bbluesleep\.o\b",m.read_text(errors="replace")) for m in makefiles):
+                  candidates.append(p.parent.resolve())
+          candidates=sorted(set(candidates))
+          pathlib.Path("report/bluesleep-source-paths.txt").write_text("\n".join(map(str,candidates))+"\n")
+          if len(candidates)==1:
+              pathlib.Path("inputs/bluesleep-dir").write_text(str(candidates[0])+"\n")
+          PY
+          if [ -s inputs/bluesleep-dir ]; then
+            B=$(cat inputs/bluesleep-dir)
+            set +e
+            timeout --kill-after=30s 15m "${KMAKE[@]}" -j2 M="$B" "${extra[@]}" modules 2>&1 | tee report/bluesleep-build.log
+            brc=("${PIPESTATUS[@]}")
+            set -e
+            printf 'bluesleep_exit=%s\nbluesleep_tee=%s\n' "${brc[0]}" "${brc[1]}" | tee report/bluesleep-exit.txt
+          else
+            echo 'BLUESLEEP_BLOCKED: source Kbuild absent or ambiguous' | tee report/bluesleep-exit.txt
+          fi
+          find "$D" -type f -name '*.ko' -print | tee report/dataipa-module-paths.txt
+          test ! -e "$O/vmlinux"
+          test "${rc[0]}" = 0 && test "${rc[1]}" = 0
+      - name: Compare stock IPA and GSI against device reference
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, hashlib, json, re, sys
+          out=pathlib.Path("report")
+          out.mkdir(exist_ok=True)
+          names=("ipam","gsim")
+          # Reference extracted offline with kmod 34.2 from the two user-supplied device binaries.
+          # SHA256 of canonical JSON maps (symbol -> normalized 8-digit CRC), not just symbol counts.
+          reference=json.loads("{\"ipam\":{\"exports\":{\"count\":132,\"sha256\":\"8e3d98b0e73bb95fd03644e308728970230135a28a44d9ec23f936bb9a3ef96a\"},\"imports\":{\"count\":374,\"sha256\":\"7f8a920608e1efaae243096ca518867367860e20f8dd93038312789256d4fdfd\"},\"meta\":{\"depends\":\"gsim,ipa_fmwk,mdt_loader,mhi,qcom-scm,qcom_ipc_logging,qmi_helpers,rproc_qcom_common,smem\",\"license\":\"GPL v2\\nGPL v2\\nGPL v2\\nGPL v2\",\"name\":\"ipam\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0dd9570852e530d43eefe038629117e714fe6687c44ea5427fa100e9ef85edf0\"},\"gsim\":{\"exports\":{\"count\":78,\"sha256\":\"c4a149df3afcb9fb4aa0274308f431c6a244336b3f62d3416fd3441f3e97a19f\"},\"imports\":{\"count\":69,\"sha256\":\"e365107fa39e2d1c91c4baf9560abe72a01992602e91c14e5035be9d088c453e\"},\"meta\":{\"depends\":\"qcom_ipc_logging\",\"license\":\"GPL v2\",\"name\":\"gsim\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0ef37d4900bcc5b2c9608e8611d96ac314ddeb8b97692f272b5bd01fbd3a739c\"}}")
+          (out/"device-reference.json").write_text(json.dumps(reference,indent=2,sort_keys=True)+"\n")
+          def run(*args):
+              return subprocess.check_output(args,text=True).strip()
+          def query(p):
+              h=run("readelf","-h",str(p))
+              assert "AArch64" in h and "REL (Relocatable file)" in h and "ELF64" in h and "little endian" in h,p
+              def crc_map(flag):
+                  result={}
+                  for line in run("modprobe",flag,str(p)).splitlines():
+                      fields=line.split()
+                      assert len(fields)==2 and re.fullmatch(r"0x[0-9a-fA-F]+",fields[0]), (flag,line)
+                      crc,sym=fields
+                      assert sym not in result, (flag,sym)
+                      result[sym]=f"{int(crc,16):08x}"
+                  assert result,(flag,str(p))
+                  return result
+              meta={k:run("modinfo","-F",k,str(p)) for k in ("name","vermagic","depends","license","signer","sig_key","sig_hashalgo")}
+              meta["depends"]=",".join(sorted(filter(None,meta["depends"].split(","))))
+              imports=crc_map("--show-modversions")
+              exports=crc_map("--show-exports")
+              assert "module_layout" in imports
+              # Refuse to infer export CRC equality when kmod cannot read actual CRCs.
+              assert any(int(v,16) for v in exports.values()), "Export CRCs not available"
+              return {"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"meta":meta,"imports":imports,"exports":exports}
+          def digest_map(a):
+              return {"count":len(a),"sha256":hashlib.sha256(json.dumps(a,sort_keys=True,separators=(",",":")).encode()).hexdigest()}
+          issues=[]
+          for name in names:
+              o=reference[name]
+              matches=sorted(pathlib.Path("src/vendor/qcom/opensource/dataipa").rglob(name+".ko"))
+              assert matches, "Missing isolated stock module: "+name
+              variants={hashlib.sha256(p.read_bytes()).hexdigest():p for p in matches if p.is_file()}
+              assert len(variants)==1, "Ambiguous stock module variants: "+name
+              c=query(next(iter(variants.values())))
+              (out/(name+".stock.json")).write_text(json.dumps(c,indent=2,sort_keys=True)+"\n")
+              for key in ("name","vermagic","depends","license"):
+                  if o["meta"][key]!=c["meta"][key]:
+                      issues.append(f"{name} metadata {key}: {o['meta'][key]!r} != {c['meta'][key]!r}")
+              for field in ("imports","exports"):
+                  actual=digest_map(c[field])
+                  print(name,field,"expected",o[field],"actual",actual)
+                  if o[field]!=actual:
+                      issues.append(f"{name} {field} CRC map differs: {o[field]} != {actual}")
+              print(name,"signature original/stock",repr(o["meta"]["signer"]),repr(c["meta"]["signer"]))
+          result=("ABI_COMPARISON_FAIL\n"+"\n".join(issues)) if issues else "ABI_COMPARISON_PASS: metadata and canonical import/export CRC map digests match supplied device-original references."
+          result+="\nNo module load performed. Signature trust, runtime behavior and runtime safety are not established. NOT INSTALLABLE."
+          (out/"result.txt").write_text(result+"\n")
+          print(result)
+          sys.exit(bool(issues))
+          PY
+      - name: Upload all offline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU179-connectivity-external-evidence
+          path: report/
+          retention-days: 30
+          if-no-files-found: error
