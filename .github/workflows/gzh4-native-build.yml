@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -190,7 +190,7 @@ jobs:
           SH
           chmod 755 "$RUNNER_TEMP/crau-resource-monitor.sh"
       - name: Attempt stock Samsung native build
-        timeout-minutes: 150
+        timeout-minutes: 315
         run: |
           set -euo pipefail
           mkdir -p "$PWD/report"
@@ -214,14 +214,17 @@ jobs:
           # Keep the build failure as data until evidence has been uploaded.
           # Do not treat a failed build as a successful reference.
           set +e
-          RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+          # Exit before the Actions hard deadline so diagnostics can be uploaded.
+          timeout --signal=TERM --kill-after=60s 300m env RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
           result=("${PIPESTATUS[@]}")
           set -e
+          if [ "${result[0]}" = 124 ]; then echo "CRAU179_BUILD_SOFT_TIMEOUT=1" | tee "$ROOT/report/build-timeout.txt"; fi
+          if [ "${result[0]}" = 137 ]; then echo "CRAU179_BUILD_SIGKILL=1 (cause not established)" | tee "$ROOT/report/build-sigkill.txt"; fi
           printf 'build_exit=%s\ntee_exit=%s\n' "${result[0]}" "${result[1]}" | tee "$ROOT/report/build-exit.txt"
           grep -inE 'fatal error:|error:|No rule to make|No such file|not found|Error [0-9]+|Killed|No space left' "$ROOT/report/stock-build.log" | tail -n 100 > "$ROOT/report/failure-extract.txt" || true
           tail -n 100 "$ROOT/report/stock-build.log" > "$ROOT/report/build-tail.txt"
           {
-            echo '### CRAU175 R5 compilation result'
+            echo '### CRAU179 stock compilation result'
             echo 'Compiler/driver exit:' "${result[0]}"
             echo 'Log capture exit:' "${result[1]}"
             echo 'Last diagnostic lines:'
@@ -254,6 +257,7 @@ jobs:
         with:
           name: CRAU175-stock-build-evidence
           path: report/
+          retention-days: 14
           if-no-files-found: error
       - name: Enforce stock reference build and module ABI gate
         if: always()
