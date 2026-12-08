@@ -1,0 +1,90 @@
+name: UltraCool R19 - exact GZH4 CPU source and QoS audit
+on:
+  push:
+    branches: [ultracool-r19-exact-cpu-source]
+    paths: ['.github/workflows/ultracool-r19-exact-cpu-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Restore authenticated Samsung base and GZH4 delta
+        run: |
+          set -euo pipefail
+          mkdir -p src report/source
+          gh release download gzh4-source -p SM-S908E_16_Opensource.zip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+          unzip -p SM-S908E_16_Opensource.zip README_Kernel.txt > report/README_Kernel.txt
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.txt > report/README_GZH4.txt
+          unzip -p SM-S908E_16_Opensource.zip Kernel.tar.gz | tar --no-same-owner --no-same-permissions -xzf - -C src
+          unzip -p SM-S908E_16_Opensource_S908EXXSEGZH4.zip S908EXXSEGZH4_kernel.tar.gz | tar --no-same-owner --no-same-permissions --strip-components=1 -xzf - -C src
+          test -f src/kernel_platform/common/Makefile
+      - name: Extract exact CPU implementations and locate static frequency votes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, hashlib, shutil
+          root=pathlib.Path("src")
+          out=pathlib.Path("report")
+          core=re.compile(r"^(cpufreq(?:[_-].*)?|qcom-cpufreq.*|qcom_cpu.*|core_ctl.*|walt.*|schedutil.*|qos|pm_qos|c1dcvs.*|cpu_voltage_cooling.*|input_booster.*|sec_argos.*|msm_performance.*|lpm-levels.*|qcom.*lpm.*|psci.*idle.*|energy_model.*|cpuidle.*|qcom.*memlat.*|memlat.*|dcvs.*|thermal_pause.*|qti_cpufreq.*|shared_rail.*|plh.*)\.(c|h)$",re.I)
+          rx=re.compile(r"\bfreq_qos_(?:add_request|update_request|remove_request|read_value)\s*\(|\bFREQ_QOS_MIN\b|\b614400\b|\b614400000\b|\bmin_freq_req\b|\bscaling_min_freq\b|\bcflm_freq_decision\b|\bcflm_get_silver_boost\b|\brtg_boost_freq\b|\bnr_prev_assist_thresh\b|\bsched_min_task_util_for_colocation\b|\benable_c1dcvs\b|\bvbf_offset\b")
+          focus=re.compile(r"freq_qos_|FREQ_QOS_MIN|min_freq_req|scaling_min_freq|614400|cflm_get_silver_boost|cflm_freq_decision|rtg_boost_freq|nr_prev_assist_thresh|enable_c1dcvs|vbf_offset")
+          n=0
+          with (out/"source-manifest.tsv").open("w") as manifest, (out/"qos-call-sites.txt").open("w") as sites, (out/"priority-context.txt").open("w") as ctx:
+              for p in sorted(root.rglob("*")):
+                  if not p.is_file() or p.is_symlink() or p.suffix not in (".c",".h",".dts",".dtsi",".xml"): continue
+                  if p.stat().st_size>8_000_000: continue
+                  rel=p.relative_to(root)
+                  data=p.read_bytes()
+                  s=data.decode("utf-8","replace")
+                  hit=[(i,l) for i,l in enumerate(s.splitlines(),1) if rx.search(l)]
+                  is_cpu=bool(core.match(p.name)) or ("/sched/walt/" in str(rel) and p.suffix in (".c",".h"))
+                  is_dts=p.suffix in (".dts",".dtsi") and bool(re.search(r"waipio|taro|b0q|diwali",str(rel),re.I)) and bool(hit)
+                  is_owner=bool(hit) and p.suffix==".c" and bool(re.search(r"freq_qos_(?:add_request|update_request)\s*\(",s))
+                  if hit:
+                      for i,l in hit: sites.write(f"{rel}:{i}: {l.strip()}\n")
+                  if not (is_cpu or is_dts or is_owner): continue
+                  dest=out/"source"/rel
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  dest.write_bytes(data)
+                  manifest.write(f"{hashlib.sha256(data).hexdigest()}\t{len(data)}\t{rel}\n")
+                  n+=1
+                  if is_cpu or is_owner:
+                      lines=s.splitlines()
+                      indices=set()
+                      for i,l in hit:
+                          if focus.search(l): indices.update(range(max(1,i-4),min(len(lines),i+5)+1))
+                      if indices:
+                          ctx.write(f"\n=== {rel} ===\n")
+                          for i in sorted(indices): ctx.write(f"{i}: {lines[i-1]}\n")
+          print("SELECTED_SOURCE_FILES",n)
+          if not n: raise SystemExit("No selected sources")
+          PY
+          echo '=== PRIORITY: CPUFreq / Samsung / WALT exact excerpts ==='
+          python3 - <<'PY'
+          import pathlib,re
+          p=pathlib.Path("report/priority-context.txt")
+          blocks=p.read_text().split("\n=== ")
+          pattern=re.compile(r"(?:cpufreq\.c|cpufreq_limit\.c|core_ctl\.c|walt.*cpufreq.*\.c|c1dcvs.*\.c|msm_performance\.c) ===",re.I)
+          budget=120000
+          for b in blocks:
+              if not pattern.search(b.splitlines()[0] if b.splitlines() else ""): continue
+              s=b[:min(18000,budget)]
+              print("=== "+s)
+              budget-=len(s)
+              if budget<=0: break
+          PY
+          echo SOURCE_AUDIT_COMPLETE_NO_COMPILE_NO_DEVICE_WRITES
+      - name: Upload exact CPU source evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltraCool-R19-GZH4-CPU-source-evidence
+          path: report/
+          retention-days: 30
+          if-no-files-found: error
