@@ -1,19 +1,51 @@
 name: CRAU175 - GZH4 stock native build
 on:
-  push:
-    paths:
-      - '.github/workflows/gzh4-native-build.yml'
   workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Existing trusted runner label; choose a >=16 GiB runner for recovery"
+        required: true
+        default: ubuntu-24.04
+        type: string
+      allow_low_memory:
+        description: "Explicitly allow experimental build on a runner below 15 GiB RAM"
+        required: true
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner_label }}
     timeout-minutes: 360
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: R6 - admit runner resources before expensive work
+        env:
+          ALLOW_LOW_MEMORY: ${{ inputs.allow_low_memory }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          {
+            echo 'CRAU175_R6=1'
+            date -u +%FT%TZ
+            free -m
+            df -h .
+            nproc
+            cat /proc/self/cgroup
+          } | tee report/r6-runner.txt
+          ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+          # 15 GiB usable RAM accommodates nominal 16 GiB hosts.
+          if [ "$ram" -lt 15728640 ] && [ "$ALLOW_LOW_MEMORY" != true ]; then
+            echo 'R6_RESOURCE_GATE: low RAM; select an existing trusted >=16 GiB runner or explicitly opt in to low-memory mode' | tee -a report/r6-runner.txt
+            exit 1
+          fi
+          cpu_set=$(python3 -c 'import os,sys; n=2 if int(sys.argv[1])<15728640 else 4; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:n])))' "$ram")
+          test -n "$cpu_set"
+          jobs=$(taskset -c "$cpu_set" nproc)
+          printf 'CRAU_CPUSET=%s\nCRAU_JOBS=%s\n' "$cpu_set" "$jobs" | tee -a "$GITHUB_ENV" report/r6-runner.txt
       - name: Reclaim runner-only unused SDK disk space
         run: |
           set -euo pipefail
@@ -96,25 +128,34 @@ jobs:
           done
           echo 'HOST_TOOL_SUBSTITUTION: Ubuntu bison/flex/m4; Android Clang remains r416183b'
           df -h .
-      - name: CRAU R5 - provision additional runner-only swap
+      - name: R6 - adapt swap to measured RAM and free disk
         run: |
           set -euo pipefail
           mkdir -p report
-          F="$RUNNER_TEMP/crau-r5.swap"
-          test ! -e "$F"
+          ram=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
           available=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2{print $4}')
-          # Reserve at least 16 GiB of free disk at this point after allocating 8 GiB.
-          test "$available" -ge 25165824 || { echo "CRAU_R5_BLOCKED: insufficient disk for additional swap"; exit 1; }
           free -m | tee report/swap-before.txt
-          sudo install -m 600 /dev/null "$F"
-          sudo dd if=/dev/zero of="$F" bs=1M count=8192 conv=fsync status=progress
-          sudo mkswap "$F"
-          sudo swapon "$F"
+          # Reserve 24 GiB for compilation output; never consume arbitrary free disk.
+          reserve=25165824
+          extra=0
+          if [ "$ram" -lt 15728640 ]; then
+            extra=$(( (available-reserve)/1048576 ))
+            [ "$extra" -le 12 ] || extra=12
+            [ "$extra" -ge 4 ] || { echo 'R6_RESOURCE_GATE: insufficient disk for low-memory build'; exit 1; }
+          fi
+          if [ "$extra" -gt 0 ]; then
+            F="$RUNNER_TEMP/crau-r6.swap"
+            test ! -e "$F"
+            sudo install -m 600 /dev/null "$F"
+            sudo dd if=/dev/zero of="$F" bs=1M count="$((extra*1024))" conv=fsync status=progress
+            sudo mkswap "$F"
+            sudo swapon "$F"
+            swapon --show=NAME --noheadings | grep -Fx "$F"
+          fi
           swapon --show --bytes | tee report/swap-active.txt
-          swapon --show=NAME --noheadings | grep -Fx "$F"
           free -m | tee report/swap-after.txt
           df -h . "$RUNNER_TEMP" | tee report/disk-after-swap.txt
-          echo "CRAU_R5_SWAP_READY: 8 GiB additional swap; runner-only"
+          echo "R6_EXTRA_SWAP_GIB=$extra" | tee -a report/r6-runner.txt
       - name: CRAU R5 - constrain LLD and inspect runner resources
         run: |
           set -euo pipefail
@@ -189,6 +230,14 @@ jobs:
           done
           SH
           chmod 755 "$RUNNER_TEMP/crau-resource-monitor.sh"
+      - name: R6 - preserve pre-link evidence outside the runner
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU175-R6-prebuild-evidence
+          path: report/
+          retention-days: 30
+          if-no-files-found: error
       - name: Attempt stock Samsung native build
         timeout-minutes: 315
         run: |
@@ -215,7 +264,7 @@ jobs:
           # Do not treat a failed build as a successful reference.
           set +e
           # Exit before the Actions hard deadline so diagnostics can be uploaded.
-          timeout --signal=TERM --kill-after=60s 300m env RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
+          timeout --signal=TERM --kill-after=60s 285m taskset -c "$CRAU_CPUSET" env MAKEFLAGS="-j$CRAU_JOBS" RECOMPILE_KERNEL=1 ./kernel_platform/build/android/prepare_vendor.sh sec gki 2>&1 | tee "$ROOT/report/stock-build.log"
           result=("${PIPESTATUS[@]}")
           set -e
           if [ "${result[0]}" = 124 ]; then echo "CRAU179_BUILD_SOFT_TIMEOUT=1" | tee "$ROOT/report/build-timeout.txt"; fi
@@ -257,7 +306,7 @@ jobs:
         with:
           name: CRAU175-stock-build-evidence
           path: report/
-          retention-days: 14
+          retention-days: 30
           if-no-files-found: error
       - name: Enforce stock reference build and module ABI gate
         if: always()
@@ -277,3 +326,72 @@ jobs:
             [ "$found" = 1 ] || { echo "::error::No valid modversioned stock $m.ko"; exit 1; }
           done
           echo 'STOCK_REFERENCE_GATE_PASS: rebuilt modules present; device-original compatibility not yet established'
+      - name: R6 - compare rebuilt stock ABI to device originals
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, hashlib, json, re, sys
+          out=pathlib.Path("report")
+          out.mkdir(exist_ok=True)
+          names=("ipam","gsim")
+          # Reference extracted offline with kmod 34.2 from the two user-supplied device binaries.
+          # SHA256 of canonical JSON maps (symbol -> normalized 8-digit CRC), not just symbol counts.
+          reference=json.loads("{\"ipam\":{\"exports\":{\"count\":132,\"sha256\":\"8e3d98b0e73bb95fd03644e308728970230135a28a44d9ec23f936bb9a3ef96a\"},\"imports\":{\"count\":374,\"sha256\":\"7f8a920608e1efaae243096ca518867367860e20f8dd93038312789256d4fdfd\"},\"meta\":{\"depends\":\"gsim,ipa_fmwk,mdt_loader,mhi,qcom-scm,qcom_ipc_logging,qmi_helpers,rproc_qcom_common,smem\",\"license\":\"GPL v2\\nGPL v2\\nGPL v2\\nGPL v2\",\"name\":\"ipam\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0dd9570852e530d43eefe038629117e714fe6687c44ea5427fa100e9ef85edf0\"},\"gsim\":{\"exports\":{\"count\":78,\"sha256\":\"c4a149df3afcb9fb4aa0274308f431c6a244336b3f62d3416fd3441f3e97a19f\"},\"imports\":{\"count\":69,\"sha256\":\"e365107fa39e2d1c91c4baf9560abe72a01992602e91c14e5035be9d088c453e\"},\"meta\":{\"depends\":\"qcom_ipc_logging\",\"license\":\"GPL v2\",\"name\":\"gsim\",\"sig_hashalgo\":\"\",\"sig_key\":\"\",\"signer\":\"\",\"vermagic\":\"5.10.236-android12-9-gki-31998796-abS908EXXSEGZH4 SMP preempt mod_unload modversions aarch64\"},\"sha256\":\"0ef37d4900bcc5b2c9608e8611d96ac314ddeb8b97692f272b5bd01fbd3a739c\"}}")
+          (out/"device-reference.json").write_text(json.dumps(reference,indent=2,sort_keys=True)+"\n")
+          def run(*args):
+              return subprocess.check_output(args,text=True).strip()
+          def query(p):
+              h=run("readelf","-h",str(p))
+              assert "AArch64" in h and "REL (Relocatable file)" in h and "ELF64" in h and "little endian" in h,p
+              def crc_map(flag):
+                  result={}
+                  for line in run("modprobe",flag,str(p)).splitlines():
+                      fields=line.split()
+                      assert len(fields)==2 and re.fullmatch(r"0x[0-9a-fA-F]+",fields[0]), (flag,line)
+                      crc,sym=fields
+                      assert sym not in result, (flag,sym)
+                      result[sym]=f"{int(crc,16):08x}"
+                  assert result,(flag,str(p))
+                  return result
+              meta={k:run("modinfo","-F",k,str(p)) for k in ("name","vermagic","depends","license","signer","sig_key","sig_hashalgo")}
+              meta["depends"]=",".join(sorted(filter(None,meta["depends"].split(","))))
+              imports=crc_map("--show-modversions")
+              exports=crc_map("--show-exports")
+              assert "module_layout" in imports
+              # Refuse to infer export CRC equality when kmod cannot read actual CRCs.
+              assert any(int(v,16) for v in exports.values()), "Export CRCs not available"
+              return {"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"meta":meta,"imports":imports,"exports":exports}
+          def digest_map(a):
+              return {"count":len(a),"sha256":hashlib.sha256(json.dumps(a,sort_keys=True,separators=(",",":")).encode()).hexdigest()}
+          issues=[]
+          for name in names:
+              o=reference[name]
+              matches=sorted(pathlib.Path("src/out").rglob(name+".ko"))
+              assert matches, "Missing rebuilt stock module: "+name
+              variants={hashlib.sha256(p.read_bytes()).hexdigest():p for p in matches if p.is_file()}
+              assert len(variants)==1, "Ambiguous stock module variants: "+name
+              c=query(next(iter(variants.values())))
+              (out/(name+".stock.json")).write_text(json.dumps(c,indent=2,sort_keys=True)+"\n")
+              for key in ("name","vermagic","depends","license"):
+                  if o["meta"][key]!=c["meta"][key]:
+                      issues.append(f"{name} metadata {key}: {o['meta'][key]!r} != {c['meta'][key]!r}")
+              for field in ("imports","exports"):
+                  actual=digest_map(c[field])
+                  print(name,field,"expected",o[field],"actual",actual)
+                  if o[field]!=actual:
+                      issues.append(f"{name} {field} CRC map differs: {o[field]} != {actual}")
+              print(name,"signature original/stock",repr(o["meta"]["signer"]),repr(c["meta"]["signer"]))
+          result=("ABI_COMPARISON_FAIL\n"+"\n".join(issues)) if issues else "ABI_COMPARISON_PASS: metadata and canonical import/export CRC map digests match supplied device-original references."
+          result+="\nNo module load performed. Signature trust, runtime behavior and runtime safety are not established. NOT INSTALLABLE."
+          (out/"r6-stock-device-abi.txt").write_text(result+"\n")
+          print(result)
+          sys.exit(bool(issues))
+          PY
+      - name: R6 - upload final device ABI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU175-R6-device-stock-abi
+          path: report/
+          retention-days: 30
+          if-no-files-found: warn
