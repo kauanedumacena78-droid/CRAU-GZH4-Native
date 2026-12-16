@@ -329,7 +329,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p candidate
-          gh run download 46339953995 -n CRAU176-native-candidate -D candidate
+          EXPECTED_SHA="${{ github.event.workflow_run.head_sha }}"
+          PATCH_RUN_ID=$(gh run list --workflow gzh4-combined-patch.yml --branch main --status success --limit 30 --json databaseId,headSha \
+            -q ".[] | select(.headSha == \"${EXPECTED_SHA}\") | .databaseId" | head -n 1)
+          if [ -z "$PATCH_RUN_ID" ]; then
+            echo "No successful CRAU176 run found for source commit $EXPECTED_SHA" >&2
+            exit 1
+          fi
+          echo "Using CRAU176 run $PATCH_RUN_ID for commit $EXPECTED_SHA"
+          gh run download "$PATCH_RUN_ID" -n CRAU176-native-candidate -D candidate
+          test -s candidate/CRAU176-combined.patch
           D=src/vendor/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3
           echo "5600487b8d80172c649913bcd8fcaa44665f36146c6ca6a1dede5b350b441cd1  $D/ipa_pm.c" | sha256sum -c -
           echo "30d1cfa07eb76bef7d0c497190d968761d757a4c42e69c4ab56bf75a17e7f529  $D/ipa_dp.c" | sha256sum -c -

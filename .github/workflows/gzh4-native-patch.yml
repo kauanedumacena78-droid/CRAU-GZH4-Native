@@ -66,7 +66,7 @@ jobs:
               print('IPA_PATCH_BLOCKED: APPS enum definition not verified in selected headers')
           else:
               replacement=('delay = IPA_PM_DEFERRED_TIMEOUT;\n'
-                  '#ifdef CRAU174_IPA_APPS_EXPERIMENT\n'
+                  '#ifdef CRAU_IPA_APPS_EXPERIMENT\n'
                   '\t\tif (client->group == IPA_PM_GROUP_APPS &&\n'
                   '\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_VIRTUAL &&\n'
                   '\t\t    ipa3_ctx->ipa3_hw_mode != IPA_HW_MODE_EMULATION)\n'
@@ -78,7 +78,7 @@ jobs:
               patch=''.join(difflib.unified_diff(orig.splitlines(True),patched.splitlines(True),fromfile='a/'+target,tofile='b/'+target))
               (out/'CRAU174_ipa_apps_experimental.patch').write_text(patch)
               print(patch)
-              print('IPA_PATCH_GENERATED default off; enable only in experimental build with -DCRAU174_IPA_APPS_EXPERIMENT')
+              print('IPA_PATCH_GENERATED default off; enable only in experimental build with -DCRAU_IPA_APPS_EXPERIMENT')
               print('ORIGINAL_SOURCE_SHA256',hashlib.sha256(orig.encode()).hexdigest())
           print('PREPARATION_COMPLETE; GSI not modified; no binary build or load')
           PY
