@@ -1,0 +1,108 @@
+name: CRAU180 - Targeted GZH4 kernel source export
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download and verify official Samsung GZH4 source archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release download gzh4-source \
+            -p 'SM-S908E_16_Opensource.zip' \
+            -p 'SM-S908E_16_Opensource_S908EXXSEGZH4.zip'
+          echo '832367aa508cf01ef9d310d53c704d863ba52c27020a594d1f9abef39a8f521f  SM-S908E_16_Opensource.zip' | sha256sum -c -
+          echo '28630185b1a22162c46d3317884cf55f11bb98a66cac0cc3cb17a5906cfa7557  SM-S908E_16_Opensource_S908EXXSEGZH4.zip' | sha256sum -c -
+      - name: Export only power, scheduler, GPU, connectivity and build sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import zipfile, tarfile, pathlib, hashlib, json, os
+          out = pathlib.Path('CRAU180-source')
+          out.mkdir()
+          roots = [
+            'vendor/qcom/opensource/dataipa/',
+            'kernel_platform/msm-kernel/kernel/sched/',
+            'kernel_platform/msm-kernel/drivers/cpufreq/',
+            'kernel_platform/msm-kernel/drivers/cpuidle/',
+            'kernel_platform/msm-kernel/drivers/devfreq/',
+            'kernel_platform/msm-kernel/drivers/gpu/',
+            'kernel_platform/msm-kernel/drivers/thermal/',
+            'kernel_platform/msm-kernel/drivers/power/',
+            'kernel_platform/msm-kernel/drivers/base/power/',
+            'kernel_platform/msm-kernel/drivers/soc/qcom/',
+            'kernel_platform/msm-kernel/drivers/clk/qcom/',
+            'kernel_platform/msm-kernel/drivers/interconnect/',
+            'kernel_platform/msm-kernel/drivers/regulator/',
+            'kernel_platform/msm-kernel/drivers/opp/',
+            'kernel_platform/msm-kernel/arch/arm64/configs/',
+            'kernel_platform/msm-kernel/arch/arm64/boot/dts/qcom/',
+            'kernel_platform/msm-kernel/arch/arm64/boot/dts/samsung/rainbow/b0q/',
+            'kernel_platform/msm-kernel/include/linux/',
+            'kernel_platform/build/android/',
+            'kernel_platform/tools/libufdt/',
+          ]
+          allowed = {'.c','.h','.S','.s','.dts','.dtsi','.mk','.bp','.bzl','.py','.sh','.yml','.yaml','.config','.txt','.xml','.json','.cfg','.inc','.lds'}
+          special = {'Makefile','Kconfig','Kbuild','BUILD','README','README.md'}
+          records = {}
+          def norm(name, is_delta):
+            n = name.removeprefix('./')
+            if is_delta:
+              n = n.removeprefix('Kernel/')
+            return n
+          def consume(zipname, member, is_delta):
+            with zipfile.ZipFile(zipname) as z, z.open(member) as raw, tarfile.open(fileobj=raw, mode='r|*') as tf:
+              for m in tf:
+                if not m.isfile():
+                  continue
+                n = norm(m.name, is_delta)
+                p = pathlib.PurePosixPath(n)
+                if p.is_absolute() or '..' in p.parts:
+                  continue
+                if not any(n.startswith(r) for r in roots):
+                  continue
+                if p.suffix not in allowed and p.name not in special:
+                  continue
+                if m.size > 4_000_000:
+                  continue
+                src = tf.extractfile(m)
+                if src is None:
+                  continue
+                data = src.read()
+                dest = out / n
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                records[n] = {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data), 'layer': 'GZH4' if is_delta else 'base'}
+          consume('SM-S908E_16_Opensource.zip', 'Kernel.tar.gz', False)
+          consume('SM-S908E_16_Opensource_S908EXXSEGZH4.zip', 'S908EXXSEGZH4_kernel.tar.gz', True)
+          if not records:
+            raise SystemExit('CRAU180_ERROR: no selected source files were extracted; inspect archive member paths')
+          (out/'CRAU180-MANIFEST.json').write_text(json.dumps(records, indent=2, sort_keys=True)+'\n')
+          print('CRAU180_EXPORTED_FILES', len(records))
+          print('CRAU180_TOTAL_BYTES', sum(x['bytes'] for x in records.values()))
+          print('CRAU180_TOP_LEVEL_ROOTS')
+          for r in roots:
+            count = sum(1 for n in records if n.startswith(r))
+            if count: print(count, r)
+          PY
+          cd CRAU180-source
+          zip -qr ../CRAU180-targeted-kernel-source.zip .
+          cd ..
+          sha256sum CRAU180-targeted-kernel-source.zip | tee CRAU180-targeted-kernel-source.sha256
+      - name: Upload targeted source bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRAU180-targeted-kernel-source
+          path: |
+            CRAU180-targeted-kernel-source.zip
+            CRAU180-targeted-kernel-source.sha256
+          if-no-files-found: error
+          retention-days: 7
